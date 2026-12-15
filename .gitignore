@@ -57,6 +57,7 @@ CMakeCache.txt
 *.svg
 !docs/assets/**/*.svg
 !examples/deployments/batch-gateway/batch-architecture.svg
+!lib/backends/design/*.svg
 
 *pytest_report.md
 *pytest_report.xml

@@ -1,0 +1,73 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 468" width="1000" height="468" class="ce" role="img" aria-labelledby="l2-title l2-desc">
+<title id="l2-title">Level 2: an engine with an OpenAI-compatible service</title>
+<desc id="l2-desc">Level 2. An engine with an OpenAI-compatible service needs configuration only. The openai plugin asks for the model list and returns one entry with the bytes payload. Chat stays typed at the frontend. Other routes pass through the relay. The router selects the replica for each call.</desc>
+<style>.ce{--bg:#ffffff;--frame:#d9dfd2;--panel:#ffffff;--ink:#1b2016;--muted:#586151;--line:#c6cdbd;--accent:#76B900;--edge:#7b8573;--zone:#eef3fa;--zone-line:#9bb3d1;--zone-ink:#3f5f86;--zone2:#f3f9e6;--zone3:#f7f4ee;--zone3-line:#c2b79f;}
+@media (prefers-color-scheme: dark){.ce{--bg:#14180f;--frame:#30372a;--panel:#1c2116;--ink:#e9eee1;--muted:#a4ad99;--line:#3c4434;--accent:#86cf00;--edge:#8b9581;--zone:#151d28;--zone-line:#43607f;--zone-ink:#a3c0e4;--zone2:#1b2610;--zone3:#211f19;--zone3-line:#5e5744;}}
+.ce text{font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;}
+.ce .d-bg{fill:var(--bg);stroke:var(--frame);stroke-width:1;}
+.ce .d-zone{fill:var(--zone);stroke:var(--zone-line);stroke-width:1.2;stroke-dasharray:6 4;}
+.ce .d-zone2{fill:var(--zone2);stroke:var(--accent);}
+.ce .d-zone3{fill:var(--zone3);stroke:var(--zone3-line);}
+.ce .d-zlbl{fill:var(--zone-ink);font-size:11px;font-weight:700;letter-spacing:.06em;paint-order:stroke;stroke-width:7px;stroke-linejoin:round;}
+.ce .d-zh1{stroke:var(--zone);}
+.ce .d-zh2{stroke:var(--zone2);}
+.ce .d-zh3{stroke:var(--zone3);}
+.ce .d-box{fill:var(--panel);stroke:var(--line);stroke-width:1.3;}
+.ce .d-key{stroke:var(--accent);stroke-width:2;}
+.ce .d-lbl{fill:var(--ink);font-size:13.5px;font-weight:700;}
+.ce .d-mono{font-family:"JetBrains Mono",ui-monospace,Menlo,Consolas,"Liberation Mono",monospace;font-size:12.5px;}
+.ce .d-sub{fill:var(--muted);font-size:11.5px;}
+.ce .d-edge{fill:none;stroke:var(--edge);stroke-width:1.5;}
+.ce .d-dash{stroke-dasharray:5 4;}
+.ce .d-ah{fill:var(--edge);}
+.ce .d-pill{fill:var(--panel);stroke:var(--line);stroke-width:.8;}
+.ce .d-pilltxt{fill:var(--muted);font-size:10.5px;}</style>
+<rect class="d-bg" x="0.5" y="0.5" width="999" height="467" rx="12"/>
+<defs><marker id="l2-ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="d-ah" d="M0,0.8 L9,5 L0,9.2 z"/></marker></defs>
+<g id="l2-zfe" class="d-zoneg"><rect class="d-zone" x="140" y="16" width="840" height="172" rx="10"/></g>
+<g id="l2-zplug" class="d-zoneg"><rect class="d-zone d-zone2" x="140" y="210" width="840" height="112" rx="10"/></g>
+<g id="l2-zeng" class="d-zoneg"><rect class="d-zone d-zone3" x="140" y="344" width="840" height="108" rx="10"/></g>
+<g id="l2-client" class="d-node"><rect class="d-box" x="20" y="100" width="100" height="64" rx="8"/></g>
+<g id="l2-http" class="d-node"><rect class="d-box" x="156" y="100" width="130" height="64" rx="8"/></g>
+<g id="l2-chat" class="d-node"><rect class="d-box" x="314" y="100" width="156" height="64" rx="8"/></g>
+<g id="l2-relay" class="d-node"><rect class="d-box" x="498" y="100" width="140" height="64" rx="8"/></g>
+<g id="l2-router" class="d-node"><rect class="d-box" x="666" y="100" width="140" height="64" rx="8"/></g>
+<g id="l2-file" class="d-node"><rect class="d-box" x="834" y="36" width="130" height="40" rx="8"/></g>
+<g id="l2-host" class="d-node"><rect class="d-box" x="834" y="100" width="130" height="64" rx="8"/></g>
+<g id="l2-ops" class="d-node"><rect class="d-box" x="156" y="242" width="482" height="64" rx="8"/></g>
+<g id="l2-ebytes" class="d-node"><rect class="d-box d-key" x="666" y="242" width="140" height="64" rx="8"/></g>
+<g id="l2-connect" class="d-node"><rect class="d-box" x="834" y="242" width="130" height="64" rx="8"/></g>
+<g id="l2-server" class="d-node"><rect class="d-box" x="160" y="372" width="800" height="62" rx="8"/></g>
+<path id="l2-e_c" class="d-edge" d="M120,132 L156,132" marker-end="url(#l2-ah)"/>
+<path id="l2-e_hc" class="d-edge" d="M286,132 L314,132" marker-end="url(#l2-ah)"/>
+<path id="l2-e_cr" class="d-edge" d="M470,132 L498,132" marker-end="url(#l2-ah)"/>
+<path id="l2-e_lr" class="d-edge" d="M638,132 L666,132" marker-end="url(#l2-ah)"/>
+<path id="l2-e_lane" class="d-edge" d="M221,100 L221,70 L568,70 L568,100" marker-end="url(#l2-ah)"/>
+<path id="l2-e_fh" class="d-edge" d="M899,76 L899,100" marker-end="url(#l2-ah)"/>
+<path id="l2-d_by" class="d-edge" d="M736,164 L736,242" marker-end="url(#l2-ah)"/>
+<path id="l2-h_conn" class="d-edge" d="M899,164 L899,242" marker-end="url(#l2-ah)"/>
+<path id="l2-e_ops" class="d-edge" d="M638,274 L666,274" marker-end="url(#l2-ah)"/>
+<path id="l2-g_by" class="d-edge" d="M736,306 L736,372" marker-end="url(#l2-ah)"/>
+<path id="l2-p_probe" class="d-edge" d="M899,306 L899,372" marker-end="url(#l2-ah)"/>
+<g><text class="d-zlbl d-zh1" x="152" y="34" text-anchor="start">DYNAMO FRONTEND</text>
+<text class="d-zlbl d-zh2" x="152" y="228" text-anchor="start">PLUGIN: openai  ·  in Dynamo, the same for each such server</text>
+<text class="d-zlbl d-zh3" x="152" y="362" text-anchor="start">ENGINE SERVICE  ·  owner: the engine team or an upstream project</text>
+<text class="d-lbl" x="70.0" y="129.5" text-anchor="middle">Client</text><text class="d-sub" x="70.0" y="145.5" text-anchor="middle">application</text>
+<text class="d-lbl" x="221.0" y="122.5" text-anchor="middle">HTTP service</text><text class="d-sub" x="221.0" y="138.5" text-anchor="middle">finds the model</text><text class="d-sub" x="221.0" y="152.5" text-anchor="middle">and the operation</text>
+<text class="d-lbl" x="392.0" y="122.5" text-anchor="middle">Typed chat handler</text><text class="d-sub" x="392.0" y="138.5" text-anchor="middle">checks the request;</text><text class="d-sub" x="392.0" y="152.5" text-anchor="middle">reads usage in the reply</text>
+<text class="d-lbl" x="568.0" y="122.5" text-anchor="middle">Relay</text><text class="d-sub" x="568.0" y="138.5" text-anchor="middle">makes the call head;</text><text class="d-sub" x="568.0" y="152.5" text-anchor="middle">does not read the body</text>
+<text class="d-lbl" x="736.0" y="122.5" text-anchor="middle">Router</text><text class="d-sub" x="736.0" y="138.5" text-anchor="middle">selects a replica:</text><text class="d-sub" x="736.0" y="152.5" text-anchor="middle">load, session affinity</text>
+<text class="d-lbl" x="899.0" y="53.5" text-anchor="middle">Engines file</text><text class="d-sub" x="899.0" y="69.5" text-anchor="middle">type, URL, routes</text>
+<text class="d-lbl" x="899.0" y="122.5" text-anchor="middle">Host loop</text><text class="d-sub" x="899.0" y="138.5" text-anchor="middle">connect, register,</text><text class="d-sub" x="899.0" y="152.5" text-anchor="middle">hold, withdraw</text>
+<text class="d-lbl" x="397.0" y="264.5" text-anchor="middle">Operations of the entry</text><text class="d-sub" x="397.0" y="280.5" text-anchor="middle">a default table in the plugin;</text><text class="d-sub" x="397.0" y="294.5" text-anchor="middle">the engines file adds or removes a route</text>
+<text class="d-lbl" x="736.0" y="264.5" text-anchor="middle">Entry: bytes</text><text class="d-sub" x="736.0" y="280.5" text-anchor="middle">Engine.call: one call</text><text class="d-sub" x="736.0" y="294.5" text-anchor="middle">for each exchange</text>
+<text class="d-lbl d-mono" x="899.0" y="264.5" text-anchor="middle">connect()</text><text class="d-sub" x="899.0" y="280.5" text-anchor="middle">GET /v1/models;</text><text class="d-sub" x="899.0" y="294.5" text-anchor="middle">one model</text>
+<text class="d-lbl" x="560.0" y="400.5" text-anchor="middle">OpenAI-compatible server, not changed</text><text class="d-sub" x="560.0" y="416.5" text-anchor="middle">own tokenizer and chat template  ·  chat, completions, speech, images, realtime</text>
+<rect class="d-pill" x="351.6" y="61" width="86.8" height="18" rx="9"/><text class="d-pilltxt" x="395" y="73.6" text-anchor="middle">other routes</text>
+<rect class="d-pill" x="713.2" y="190" width="45.5" height="18" rx="9"/><text class="d-pilltxt" x="736" y="202.6" text-anchor="middle">bytes</text>
+<rect class="d-pill" x="870.4" y="190" width="57.3" height="18" rx="9"/><text class="d-pilltxt" x="899" y="202.6" text-anchor="middle">connect</text>
+<rect class="d-pill" x="669.0" y="324" width="134.0" height="18" rx="9"/><text class="d-pilltxt" x="736" y="336.6" text-anchor="middle">HTTP, SSE, WebSocket</text>
+<rect class="d-pill" x="876.2" y="324" width="45.5" height="18" rx="9"/><text class="d-pilltxt" x="899" y="336.6" text-anchor="middle">probe</text></g>
+</svg>

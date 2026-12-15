@@ -1,0 +1,64 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 370" width="1000" height="370" class="ce" role="img" aria-labelledby="s1-title s1-desc">
+<title id="s1-title">Stream shapes through one call</title>
+<desc id="s1-desc">Three stream shapes through one call. One frame in and one frame out. One frame in and many frames out. Many frames in and many frames out at the same time. The router selects a replica one time for each call.</desc>
+<style>.ce{--bg:#ffffff;--frame:#d9dfd2;--panel:#ffffff;--ink:#1b2016;--muted:#586151;--line:#c6cdbd;--accent:#76B900;--edge:#7b8573;--zone:#eef3fa;--zone-line:#9bb3d1;--zone-ink:#3f5f86;--zone2:#f3f9e6;--zone3:#f7f4ee;--zone3-line:#c2b79f;}
+@media (prefers-color-scheme: dark){.ce{--bg:#14180f;--frame:#30372a;--panel:#1c2116;--ink:#e9eee1;--muted:#a4ad99;--line:#3c4434;--accent:#86cf00;--edge:#8b9581;--zone:#151d28;--zone-line:#43607f;--zone-ink:#a3c0e4;--zone2:#1b2610;--zone3:#211f19;--zone3-line:#5e5744;}}
+.ce text{font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;}
+.ce .d-bg{fill:var(--bg);stroke:var(--frame);stroke-width:1;}
+.ce .d-zone{fill:var(--zone);stroke:var(--zone-line);stroke-width:1.2;stroke-dasharray:6 4;}
+.ce .d-zone2{fill:var(--zone2);stroke:var(--accent);}
+.ce .d-zone3{fill:var(--zone3);stroke:var(--zone3-line);}
+.ce .d-zlbl{fill:var(--zone-ink);font-size:11px;font-weight:700;letter-spacing:.06em;paint-order:stroke;stroke-width:7px;stroke-linejoin:round;}
+.ce .d-zh1{stroke:var(--zone);}
+.ce .d-zh2{stroke:var(--zone2);}
+.ce .d-zh3{stroke:var(--zone3);}
+.ce .d-box{fill:var(--panel);stroke:var(--line);stroke-width:1.3;}
+.ce .d-key{stroke:var(--accent);stroke-width:2;}
+.ce .d-lbl{fill:var(--ink);font-size:13.5px;font-weight:700;}
+.ce .d-mono{font-family:"JetBrains Mono",ui-monospace,Menlo,Consolas,"Liberation Mono",monospace;font-size:12.5px;}
+.ce .d-sub{fill:var(--muted);font-size:11.5px;}
+.ce .d-edge{fill:none;stroke:var(--edge);stroke-width:1.5;}
+.ce .d-dash{stroke-dasharray:5 4;}
+.ce .d-ah{fill:var(--edge);}
+.ce .d-pill{fill:var(--panel);stroke:var(--line);stroke-width:.8;}
+.ce .d-pilltxt{fill:var(--muted);font-size:10.5px;}</style>
+<rect class="d-bg" x="0.5" y="0.5" width="999" height="369" rx="12"/>
+<defs><marker id="s1-ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="d-ah" d="M0,0.8 L9,5 L0,9.2 z"/></marker></defs>
+<g id="s1-sh1" class="d-node"><rect class="d-box" x="150" y="24" width="200" height="56" rx="8"/></g>
+<g id="s1-sh2" class="d-node"><rect class="d-box" x="400" y="24" width="200" height="56" rx="8"/></g>
+<g id="s1-sh3" class="d-node"><rect class="d-box" x="650" y="24" width="200" height="56" rx="8"/></g>
+<g id="s1-client" class="d-node"><rect class="d-box" x="20" y="110" width="130" height="130" rx="8"/></g>
+<g id="s1-relay" class="d-node"><rect class="d-box" x="250" y="110" width="170" height="130" rx="8"/></g>
+<g id="s1-entry" class="d-node"><rect class="d-box d-key" x="520" y="110" width="170" height="130" rx="8"/></g>
+<g id="s1-eng" class="d-node"><rect class="d-box" x="790" y="110" width="190" height="130" rx="8"/></g>
+<g id="s1-bind" class="d-node"><rect class="d-box" x="250" y="286" width="170" height="64" rx="8"/></g>
+<g id="s1-cancel" class="d-node"><rect class="d-box" x="520" y="286" width="170" height="64" rx="8"/></g>
+<g id="s1-wd" class="d-node"><rect class="d-box" x="790" y="286" width="190" height="64" rx="8"/></g>
+<path id="s1-i1" class="d-edge" d="M150,132 L250,132" marker-end="url(#s1-ah)"/>
+<path id="s1-i2" class="d-edge" d="M420,132 L520,132" marker-end="url(#s1-ah)"/>
+<path id="s1-i3" class="d-edge" d="M690,132 L790,132" marker-end="url(#s1-ah)"/>
+<path id="s1-o3" class="d-edge" d="M790,222 L690,222" marker-end="url(#s1-ah)"/>
+<path id="s1-o2" class="d-edge" d="M520,222 L420,222" marker-end="url(#s1-ah)"/>
+<path id="s1-o1" class="d-edge" d="M250,222 L150,222" marker-end="url(#s1-ah)"/>
+<path id="s1-c_bind" class="d-edge d-nohead" d="M335,240 L335,286"/>
+<path id="s1-c_cancel" class="d-edge d-nohead" d="M605,240 L605,286"/>
+<path id="s1-c_wd" class="d-edge d-nohead" d="M885,240 L885,286"/>
+<g><text class="d-lbl" x="250.0" y="49.5" text-anchor="middle">One in, one out</text><text class="d-sub" x="250.0" y="65.5" text-anchor="middle">a JSON request and its reply</text>
+<text class="d-lbl" x="500.0" y="49.5" text-anchor="middle">One in, many out</text><text class="d-sub" x="500.0" y="65.5" text-anchor="middle">SSE, audio chunks, token IDs</text>
+<text class="d-lbl" x="750.0" y="49.5" text-anchor="middle">Many in, many out</text><text class="d-sub" x="750.0" y="65.5" text-anchor="middle">a WebSocket session</text>
+<text class="d-lbl" x="85.0" y="172.5" text-anchor="middle">Client</text><text class="d-sub" x="85.0" y="188.5" text-anchor="middle">application</text>
+<text class="d-lbl" x="335.0" y="158.5" text-anchor="middle">Relay and router</text><text class="d-sub" x="335.0" y="174.5" text-anchor="middle">the relay forwards frames;</text><text class="d-sub" x="335.0" y="188.5" text-anchor="middle">the router selects a replica</text><text class="d-sub" x="335.0" y="202.5" text-anchor="middle">at the start of the call</text>
+<text class="d-lbl d-mono" x="605.0" y="158.5" text-anchor="middle">Engine.call</text><text class="d-sub" x="605.0" y="174.5" text-anchor="middle">plugin code:</text><text class="d-sub" x="605.0" y="188.5" text-anchor="middle">opens the call</text><text class="d-sub" x="605.0" y="202.5" text-anchor="middle">to the engine</text>
+<text class="d-lbl" x="885.0" y="165.5" text-anchor="middle">Engine service</text><text class="d-sub" x="885.0" y="181.5" text-anchor="middle">HTTP, SSE</text><text class="d-sub" x="885.0" y="195.5" text-anchor="middle">or WebSocket</text>
+<text class="d-lbl" x="335.0" y="308.5" text-anchor="middle">Session affinity</text><text class="d-sub" x="335.0" y="324.5" text-anchor="middle">same session id:</text><text class="d-sub" x="335.0" y="338.5" text-anchor="middle">same replica</text>
+<text class="d-lbl" x="605.0" y="308.5" text-anchor="middle">Cancel</text><text class="d-sub" x="605.0" y="324.5" text-anchor="middle">the client drops:</text><text class="d-sub" x="605.0" y="338.5" text-anchor="middle">the call is closed</text>
+<text class="d-lbl" x="885.0" y="308.5" text-anchor="middle">Withdraw</text><text class="d-sub" x="885.0" y="324.5" text-anchor="middle">a WebSocket client gets</text><text class="d-sub" x="885.0" y="338.5" text-anchor="middle">the close code 1012</text>
+<rect class="d-pill" x="165.4" y="107" width="69.1" height="18" rx="9"/><text class="d-pilltxt" x="200" y="119.6" text-anchor="middle">stream in</text>
+<rect class="d-pill" x="162.5" y="229" width="75.0" height="18" rx="9"/><text class="d-pilltxt" x="200" y="241.6" text-anchor="middle">stream out</text>
+<rect class="d-pill" x="426.6" y="107" width="86.8" height="18" rx="9"/><text class="d-pilltxt" x="470" y="119.6" text-anchor="middle">head, frames</text>
+<rect class="d-pill" x="426.6" y="229" width="86.8" height="18" rx="9"/><text class="d-pilltxt" x="470" y="241.6" text-anchor="middle">head, frames</text>
+<rect class="d-pill" x="714.3" y="107" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="740" y="119.6" text-anchor="middle">frames</text>
+<rect class="d-pill" x="714.3" y="229" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="740" y="241.6" text-anchor="middle">frames</text></g>
+</svg>
