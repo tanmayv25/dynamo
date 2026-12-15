@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 616" width="1000" height="616" class="ce" role="img" aria-labelledby="a1-title a1-desc">
 <title id="a1-title">Custom engines: high-level architecture</title>
-<desc id="a1-desc">High-level architecture. The Dynamo frontend holds the HTTP service, the token pipeline, the relay, the router and the host loop. Each request goes through the router: a token request after the token pipeline, a byte request after the relay. A plugin gives one connection for each engine address. The connection lists entries with a tokens payload or a bytes payload. The engine is a separate service.</desc>
+<desc id="a1-desc">High-level architecture. The Dynamo frontend holds the HTTP service, the token pipeline, the relay, the router and the host loop. Each request goes through the router: a token request after the token pipeline, a frame request after the relay. A plugin gives one connection for each engine. The connection lists entries with a tokens payload or a frames payload. The engine is a separate service.</desc>
 <style>.ce{--bg:#ffffff;--frame:#d9dfd2;--panel:#ffffff;--ink:#1b2016;--muted:#586151;--line:#c6cdbd;--accent:#76B900;--edge:#7b8573;--zone:#eef3fa;--zone-line:#9bb3d1;--zone-ink:#3f5f86;--zone2:#f3f9e6;--zone3:#f7f4ee;--zone3-line:#c2b79f;}
 @media (prefers-color-scheme: dark){.ce{--bg:#14180f;--frame:#30372a;--panel:#1c2116;--ink:#e9eee1;--muted:#a4ad99;--line:#3c4434;--accent:#86cf00;--edge:#8b9581;--zone:#151d28;--zone-line:#43607f;--zone-ink:#a3c0e4;--zone2:#1b2610;--zone3:#211f19;--zone3-line:#5e5744;}}
 .ce text{font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;}
@@ -58,25 +58,25 @@
 <path id="a1-p_state" class="d-edge d-dash" d="M415,490 L415,416" marker-end="url(#a1-ah)"/>
 <path id="a1-kv" class="d-edge d-dash" d="M670,534 L720,534 L720,272" marker-end="url(#a1-ah)"/>
 <g><text class="d-zlbl d-zh1" x="152" y="34" text-anchor="start">DYNAMO FRONTEND  ·  one process</text>
-<text class="d-zlbl d-zh2" x="152" y="330" text-anchor="start">PLUGIN  ·  one connection for each engine address</text>
+<text class="d-zlbl d-zh2" x="152" y="330" text-anchor="start">PLUGIN  ·  one connection for each engine</text>
 <text class="d-zlbl d-zh3" x="152" y="474" text-anchor="start">ENGINE SERVICE  ·  a separate process</text>
 <text class="d-lbl" x="70.0" y="99.5" text-anchor="middle">Client</text><text class="d-sub" x="70.0" y="115.5" text-anchor="middle">application</text>
 <text class="d-lbl" x="235.0" y="92.5" text-anchor="middle">HTTP service</text><text class="d-sub" x="235.0" y="108.5" text-anchor="middle">OpenAI routes,</text><text class="d-sub" x="235.0" y="122.5" text-anchor="middle">engine routes</text>
 <text class="d-lbl" x="595.0" y="92.5" text-anchor="middle">Token pipeline</text><text class="d-sub" x="595.0" y="108.5" text-anchor="middle">chat template,</text><text class="d-sub" x="595.0" y="122.5" text-anchor="middle">tokenizer, parsers</text>
 <text class="d-lbl" x="865.0" y="92.5" text-anchor="middle">Relay</text><text class="d-sub" x="865.0" y="108.5" text-anchor="middle">makes the call head;</text><text class="d-sub" x="865.0" y="122.5" text-anchor="middle">does not read the body</text>
 <text class="d-lbl" x="325.0" y="224.5" text-anchor="middle">Host loop</text><text class="d-sub" x="325.0" y="240.5" text-anchor="middle">connect  ·  register  ·  hold</text><text class="d-sub" x="325.0" y="254.5" text-anchor="middle">withdraw  ·  connect again</text>
-<text class="d-lbl" x="740.0" y="224.5" text-anchor="middle">Router</text><text class="d-sub" x="740.0" y="240.5" text-anchor="middle">selects the replica for each call</text><text class="d-sub" x="740.0" y="254.5" text-anchor="middle">tokens: KV-aware, prefill and decode  ·  bytes: load, session affinity</text>
+<text class="d-lbl" x="740.0" y="224.5" text-anchor="middle">Router</text><text class="d-sub" x="740.0" y="240.5" text-anchor="middle">selects the replica for each call</text><text class="d-sub" x="740.0" y="254.5" text-anchor="middle">tokens: KV-aware, prefill and decode  ·  frames: load, session affinity</text>
 <text class="d-lbl d-mono" x="235.0" y="370.5" text-anchor="middle">connect()</text><text class="d-sub" x="235.0" y="386.5" text-anchor="middle">one entry point;</text><text class="d-sub" x="235.0" y="400.5" text-anchor="middle">called after each loss</text>
 <text class="d-lbl" x="415.0" y="377.5" text-anchor="middle">Connection</text><text class="d-sub" x="415.0" y="393.5" text-anchor="middle">entries, lost, close</text>
-<text class="d-lbl" x="595.0" y="370.5" text-anchor="middle">Entry: tokens</text><text class="d-sub" x="595.0" y="386.5" text-anchor="middle">Engine.call</text><text class="d-sub" x="595.0" y="400.5" text-anchor="middle">token IDs in and out</text>
-<text class="d-lbl" x="865.0" y="370.5" text-anchor="middle">Entry: bytes</text><text class="d-sub" x="865.0" y="386.5" text-anchor="middle">Engine.call</text><text class="d-sub" x="865.0" y="400.5" text-anchor="middle">frames in and out</text>
+<text class="d-lbl" x="595.0" y="370.5" text-anchor="middle">Entry: tokens</text><text class="d-sub" x="595.0" y="386.5" text-anchor="middle">Serving.call</text><text class="d-sub" x="595.0" y="400.5" text-anchor="middle">token IDs in and out</text>
+<text class="d-lbl" x="865.0" y="370.5" text-anchor="middle">Entry: frames</text><text class="d-sub" x="865.0" y="386.5" text-anchor="middle">Serving.call</text><text class="d-sub" x="865.0" y="400.5" text-anchor="middle">frames in and out</text>
 <text class="d-lbl" x="325.0" y="524.5" text-anchor="middle">Description and health</text><text class="d-sub" x="325.0" y="540.5" text-anchor="middle">models, role, capabilities</text><text class="d-sub" x="325.0" y="554.5" text-anchor="middle">ready  ·  lost</text>
 <text class="d-lbl" x="595.0" y="524.5" text-anchor="middle">Token API</text><text class="d-sub" x="595.0" y="540.5" text-anchor="middle">token IDs,</text><text class="d-sub" x="595.0" y="554.5" text-anchor="middle">KV events</text>
-<text class="d-lbl" x="865.0" y="524.5" text-anchor="middle">Own operations</text><text class="d-sub" x="865.0" y="540.5" text-anchor="middle">its own HTTP server,</text><text class="d-sub" x="865.0" y="554.5" text-anchor="middle">or the OpenEngine call</text>
+<text class="d-lbl" x="865.0" y="524.5" text-anchor="middle">Own operations</text><text class="d-sub" x="865.0" y="540.5" text-anchor="middle">its own HTTP server,</text><text class="d-sub" x="865.0" y="554.5" text-anchor="middle">or OpenEngine frames</text>
 <rect class="d-pill" x="206.3" y="292" width="57.3" height="18" rx="9"/><text class="d-pilltxt" x="235" y="304.6" text-anchor="middle">connect</text>
 <rect class="d-pill" x="365.7" y="292" width="98.6" height="18" rx="9"/><text class="d-pilltxt" x="415" y="304.6" text-anchor="middle">entries, state</text>
 <rect class="d-pill" x="569.3" y="292" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="595" y="304.6" text-anchor="middle">tokens</text>
-<rect class="d-pill" x="842.2" y="292" width="45.5" height="18" rx="9"/><text class="d-pilltxt" x="865" y="304.6" text-anchor="middle">bytes</text>
+<rect class="d-pill" x="839.3" y="292" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="865" y="304.6" text-anchor="middle">frames</text>
 <rect class="d-pill" x="685.5" y="437" width="69.1" height="18" rx="9"/><text class="d-pilltxt" x="720" y="449.6" text-anchor="middle">KV events</text>
 <rect class="d-pill" x="212.2" y="437" width="45.5" height="18" rx="9"/><text class="d-pilltxt" x="235" y="449.6" text-anchor="middle">reads</text>
 <rect class="d-pill" x="389.3" y="437" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="415" y="449.6" text-anchor="middle">health</text>

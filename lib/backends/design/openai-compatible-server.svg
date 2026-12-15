@@ -1,8 +1,8 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 468" width="1000" height="468" class="ce" role="img" aria-labelledby="l2-title l2-desc">
-<title id="l2-title">Level 2: an engine with an OpenAI-compatible service</title>
-<desc id="l2-desc">Level 2. An engine with an OpenAI-compatible service needs configuration only. The openai plugin asks for the model list and returns one entry with the bytes payload. Chat stays typed at the frontend. Other routes pass through the relay. The router selects the replica for each call.</desc>
+<title id="l2-title">An OpenAI-compatible server</title>
+<desc id="l2-desc">An OpenAI-compatible server. An engine with an OpenAI-compatible service needs configuration only. The openai plugin asks for the model list and returns one entry with the frames payload. Chat stays typed at the frontend. Other routes pass through the relay. The router selects the replica for each call.</desc>
 <style>.ce{--bg:#ffffff;--frame:#d9dfd2;--panel:#ffffff;--ink:#1b2016;--muted:#586151;--line:#c6cdbd;--accent:#76B900;--edge:#7b8573;--zone:#eef3fa;--zone-line:#9bb3d1;--zone-ink:#3f5f86;--zone2:#f3f9e6;--zone3:#f7f4ee;--zone3-line:#c2b79f;}
 @media (prefers-color-scheme: dark){.ce{--bg:#14180f;--frame:#30372a;--panel:#1c2116;--ink:#e9eee1;--muted:#a4ad99;--line:#3c4434;--accent:#86cf00;--edge:#8b9581;--zone:#151d28;--zone-line:#43607f;--zone-ink:#a3c0e4;--zone2:#1b2610;--zone3:#211f19;--zone3-line:#5e5744;}}
 .ce text{font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;}
@@ -62,11 +62,11 @@
 <text class="d-lbl" x="899.0" y="53.5" text-anchor="middle">Engines file</text><text class="d-sub" x="899.0" y="69.5" text-anchor="middle">type, URL, routes</text>
 <text class="d-lbl" x="899.0" y="122.5" text-anchor="middle">Host loop</text><text class="d-sub" x="899.0" y="138.5" text-anchor="middle">connect, register,</text><text class="d-sub" x="899.0" y="152.5" text-anchor="middle">hold, withdraw</text>
 <text class="d-lbl" x="397.0" y="264.5" text-anchor="middle">Operations of the entry</text><text class="d-sub" x="397.0" y="280.5" text-anchor="middle">a default table in the plugin;</text><text class="d-sub" x="397.0" y="294.5" text-anchor="middle">the engines file adds or removes a route</text>
-<text class="d-lbl" x="736.0" y="264.5" text-anchor="middle">Entry: bytes</text><text class="d-sub" x="736.0" y="280.5" text-anchor="middle">Engine.call: one call</text><text class="d-sub" x="736.0" y="294.5" text-anchor="middle">for each exchange</text>
+<text class="d-lbl" x="736.0" y="264.5" text-anchor="middle">Entry: frames</text><text class="d-sub" x="736.0" y="280.5" text-anchor="middle">Serving.call: one call</text><text class="d-sub" x="736.0" y="294.5" text-anchor="middle">for each exchange</text>
 <text class="d-lbl d-mono" x="899.0" y="264.5" text-anchor="middle">connect()</text><text class="d-sub" x="899.0" y="280.5" text-anchor="middle">GET /v1/models;</text><text class="d-sub" x="899.0" y="294.5" text-anchor="middle">one model</text>
 <text class="d-lbl" x="560.0" y="400.5" text-anchor="middle">OpenAI-compatible server, not changed</text><text class="d-sub" x="560.0" y="416.5" text-anchor="middle">own tokenizer and chat template  ·  chat, completions, speech, images, realtime</text>
 <rect class="d-pill" x="351.6" y="61" width="86.8" height="18" rx="9"/><text class="d-pilltxt" x="395" y="73.6" text-anchor="middle">other routes</text>
-<rect class="d-pill" x="713.2" y="190" width="45.5" height="18" rx="9"/><text class="d-pilltxt" x="736" y="202.6" text-anchor="middle">bytes</text>
+<rect class="d-pill" x="710.3" y="190" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="736" y="202.6" text-anchor="middle">frames</text>
 <rect class="d-pill" x="870.4" y="190" width="57.3" height="18" rx="9"/><text class="d-pilltxt" x="899" y="202.6" text-anchor="middle">connect</text>
 <rect class="d-pill" x="669.0" y="324" width="134.0" height="18" rx="9"/><text class="d-pilltxt" x="736" y="336.6" text-anchor="middle">HTTP, SSE, WebSocket</text>
 <rect class="d-pill" x="876.2" y="324" width="45.5" height="18" rx="9"/><text class="d-pilltxt" x="899" y="336.6" text-anchor="middle">probe</text></g>
