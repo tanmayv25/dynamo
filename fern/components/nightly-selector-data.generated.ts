@@ -19,16 +19,29 @@ export interface NightlyBackendBuild {
   latest?: boolean;
 }
 
+export interface NightlyBuild {
+  version: string;
+  date: string;
+  packages: string[];
+  note?: string;
+}
+
 export const NIGHTLY_BACKEND_BUILDS: NightlyBackendBuild[] = [
-  { backend: "sglang", backendVersion: "0.5.19", dynamo: "1.6.0.dev20260929", date: "Sep 29, 2026", tag: "20260929-51b83df", latest: true },
-  { backend: "sglang", backendVersion: "0.5.18", dynamo: "1.5.0.dev20260908", date: "Sep 8, 2026", tag: "20260908-946acce" },
-  { backend: "sglang", backendVersion: "0.5.17", dynamo: "1.5.0.dev20260826", date: "Aug 26, 2026", tag: "20260826-27f09d5" },
-  { backend: "trtllm", backendVersion: "1.3.0rc27", dynamo: "1.6.0.dev20260929", date: "Sep 29, 2026", tag: "20260929-51b83df", latest: true },
-  { backend: "trtllm", backendVersion: "1.3.0rc26", dynamo: "1.6.0.dev20260923", date: "Sep 23, 2026", tag: "20260923-5175723" },
-  { backend: "trtllm", backendVersion: "1.3.0rc25", dynamo: "1.5.0.dev20260914", date: "Sep 14, 2026", tag: "20260914-11b85b9" },
-  { backend: "vllm", backendVersion: "0.30.0", dynamo: "1.6.0.dev20260929", date: "Sep 29, 2026", tag: "20260929-51b83df", latest: true },
-  { backend: "vllm", backendVersion: "0.29.0", dynamo: "1.6.0.dev20260928", date: "Sep 28, 2026", tag: "20260928-b75173c" },
-  { backend: "vllm", backendVersion: "0.28.0", dynamo: "1.5.0.dev20260914", date: "Sep 14, 2026", tag: "20260914-11b85b9" },
+  { backend: "sglang", backendVersion: "1.0.0", dynamo: "1.9.0.dev20261211", date: "Dec 11, 2026", tag: "20261211-e7ebd6f", latest: true },
+  { backend: "sglang", backendVersion: "0.5.23", dynamo: "1.9.0.dev20261205", date: "Dec 5, 2026", tag: "20261205-b8e416b" },
+  { backend: "sglang", backendVersion: "0.5.22", dynamo: "1.7.0.dev20261103", date: "Nov 3, 2026", tag: "20261103-e37f0b9" },
+  { backend: "trtllm", backendVersion: "1.4.0rc5", dynamo: "1.9.0.dev20261211", date: "Dec 11, 2026", tag: "20261211-e7ebd6f", latest: true },
+  { backend: "trtllm", backendVersion: "1.4.0rc4", dynamo: "1.8.0.dev20261203", date: "Dec 3, 2026", tag: "20261203-9d6fc17" },
+  { backend: "trtllm", backendVersion: "1.4.0rc3", dynamo: "1.8.0.dev20261123", date: "Nov 23, 2026", tag: "20261123-d8a5fba" },
+  { backend: "vllm", backendVersion: "0.35.0", dynamo: "1.9.0.dev20261211", date: "Dec 11, 2026", tag: "20261211-e7ebd6f", latest: true },
+  { backend: "vllm", backendVersion: "0.34.0", dynamo: "1.9.0.dev20261210", date: "Dec 10, 2026", tag: "20261210-e77b5d7" },
+  { backend: "vllm", backendVersion: "0.33.0", dynamo: "1.8.0.dev20261123", date: "Nov 23, 2026", tag: "20261123-d8a5fba" },
+];
+
+export const NIGHTLY_BUILDS: NightlyBuild[] = [
+  { version: "1.9.0.dev20261214", date: "Dec 14, 2026", packages: ["ai-dynamo", "ai-dynamo-runtime"] },
+  { version: "1.9.0.dev20261213", date: "Dec 13, 2026", packages: ["ai-dynamo", "ai-dynamo-runtime"] },
+  { version: "1.9.0.dev20261212", date: "Dec 12, 2026", packages: ["ai-dynamo", "ai-dynamo-runtime"] },
 ];
 
 export default NIGHTLY_BACKEND_BUILDS;
