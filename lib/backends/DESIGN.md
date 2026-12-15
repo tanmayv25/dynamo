@@ -21,8 +21,7 @@ only a part of it: [section 6.6](#66-functions-for-each-host) has the list.
   in the request path. A sidecar process beside the engine is a second host of the same interface
   ([section 10](#10-the-sidecar-host)).
 - **One way to write an engine crate.** Each engine crate implements `connect`: a new engine and the
-  crate of each sidecar. The engine traits `LLMEngine` and `RawEngine` are not a part of the
-  interface.
+  crate of each sidecar.
 - **Each stream shape, for each payload.** The interface carries one in and one out, one in and many
   out, and many in and many out, for each payload. No payload fixes the shape. The routes of the
   frontend and the wire of an engine set which shapes are served ([section
@@ -1381,8 +1380,8 @@ and it is the same on the two hosts.
 | Control routes | The controls of the entry | It serves the routes, and it owns the order of a hold |
 | Admission gate and drain | Which requests are release requests | It refuses a request above the limit. It drains when the process stops |
 
-- **No engine traits.** `LLMEngine`, `RawEngine` and `ActionEngine` are not a part of the interface.
-  Each engine crate implements `connect`: the sidecar crates and a new engine.
+- **The sidecar crates.** The engine crate of each sidecar implements `connect`, as a new engine
+  does.
 - **The runtime handle.** The target of `connect` has a handle of the runtime on the sidecar host. A
   plugin that uses the handle supports the sidecar host only, because the direct host has no shared
   runtime.
