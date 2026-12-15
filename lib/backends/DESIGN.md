@@ -20,9 +20,9 @@ only a part of it: [section 6.6](#66-functions-for-each-host) has the list.
 - **A direct request path.** A request goes from the frontend to the engine service. No sidecar is
   in the request path. A sidecar process beside the engine is a second host of the same interface
   ([section 10](#10-the-sidecar-host)).
-- **Two ways to write an engine crate.** An engine crate implements `connect`, or it implements
-  the engine traits `LLMEngine` or `RawEngine`. One bridge presents the engine traits as a
-  connection ([section 10.2](#102-the-engine-traits-and-the-bridge)).
+- **One way to write an engine crate.** Each engine crate implements `connect`: a new engine and the
+  crate of each sidecar. The engine traits `LLMEngine` and `RawEngine` are not a part of the
+  interface.
 - **Each stream shape, for each payload.** The interface carries one in and one out, one in and many
   out, and many in and many out, for each payload. No payload fixes the shape. The routes of the
   frontend and the wire of an engine set which shapes are served ([section
@@ -324,7 +324,7 @@ The table gives what the host does for each event of a call, and what the client
 
 | Term | Meaning |
 |---|---|
-| Engine | The remote service that has the model. In [section 10.2](#102-the-engine-traits-and-the-bridge) an *engine object* is the object of an engine crate that implements the engine traits. It is a client of the engine, in a Dynamo process |
+| Engine | The remote service that has the model |
 | Kind of engine | An SDK engine, an OpenAI-compatible server, or a native server |
 | Engine type | The name of a plugin. It is the `type` key of a group in the engines file. One plugin serves each engine of its type |
 | Replica | One engine, as the router sees it: one connection. A pass-over is for a replica |
@@ -604,9 +604,7 @@ protocol.
   engine dials. The plugin object keeps the listener between two connections. `connect` waits for
   the engine in the time limit. Such an engine belongs to one frontend.
 - A target can have more than one address, for an engine with more than one listener.
-- The `sglang` plugin supports the two hosts. The `vllm` crate uses the engine traits with a hook
-  that needs the runtime of a sidecar, so it supports the sidecar host. On the direct host a vLLM
-  plugin implements `connect` ([section 10.2](#102-the-engine-traits-and-the-bridge)).
+- The `sglang` plugin and the `vllm` plugin support the two hosts.
 - A follower node of a multi-node engine gives a connection with no entries. Only the sidecar host
   accepts it.
 - A native server can also add an OpenEngine endpoint. Then it uses the `openengine` plugin and
@@ -680,7 +678,6 @@ functions of a host are in [section 6.6](#66-functions-for-each-host).
 | OpenEngine backend SDK: the class API | The version of the SDK package | It is separate from the revision of the wire. A new SDK release can keep the wire revision. |
 | Engines file | The `version` field of the file | The frontend refuses a file with a version that it does not know. |
 | Plugin interface | The Dynamo release | A plugin crate is in the Dynamo repository and is built with its host. Plugins are not linked at run time. |
-| Engine traits: `LLMEngine`, `RawEngine` and the factory | The Dynamo release | Served through the bridge. A new engine implements `connect`. |
 
 ### 6.6 Functions for each host
 
@@ -1296,8 +1293,6 @@ suite runs a profile only for a subject that declares the capability.
   switch. Each switch must give FAIL for its requirement and for no other requirement.
 - **Each plugin crate.** Each plugin crate in the Dynamo repository passes the plugin suite in its
   tests. A test of the plugin registry fails for a plugin that has no conformance test.
-- **The engine traits.** A crate with the engine traits uses the same plugin suite, through the
-  bridge ([section 10.2](#102-the-engine-traits-and-the-bridge)).
 
 ### 9.6 What a pass does not show
 
@@ -1316,9 +1311,9 @@ plugin as the direct host, and it serves the entries of its engine through the r
 ### 10.1 How a sidecar connects
 
 Each sidecar has a binary and flags for its engine. Some have launch scripts and deployment files.
-Its engine crate gives the plugin in one of two ways. It implements `connect`. Or it implements the
-engine traits, and one bridge presents them as a plugin with `connect`. The host sees the same
-plugin in the two cases.
+Its engine crate has a plugin that implements `connect`. The sidecar host holds this plugin, as the
+direct host does. The worker uses the Dynamo runtime for the plugin ([section
+10.2](#102-the-sidecar-host-and-the-runtime)).
 
 ![The two hosts of a plugin. On the direct host the frontend process holds the plugin, and a request goes from the frontend to the engine. On the sidecar host a sidecar process beside the engine holds the same plugin. The frontend finds the sidecar worker in the shared discovery and sends each request through the request plane.](design/hosts.svg)
 
@@ -1352,12 +1347,12 @@ The sidecars:
 
 | Sidecar | Engine side | What its connection gives | Hosts of its plugin |
 |---|---|---|---|
-| `vllm` | The gRPC token server of vLLM; KV events over ZMQ | One token entry. The crate publishes the cards of its LoRA adapters itself. Controls: sleep, wake, pause, resume. Updates: LoRA adapters and weights | Sidecar |
+| `vllm` | The gRPC token server of vLLM; KV events over ZMQ | One token entry, with its LoRA adapters. Controls: sleep, wake, pause, resume. Updates: LoRA adapters and weights | Direct and sidecar |
 | `sglang` | The gRPC token server of SGLang; KV events over ZMQ | One token entry | Direct and sidecar |
 | `trtllm` | OpenEngine | A token entry for the leader. No entry for a follower node. An entry with the role Encode for an encoder | Sidecar |
 | `lpx` | OpenEngine | One token entry | Sidecar |
 | `triton` | KServe v2, over gRPC and HTTP | One JSON entry for each model. A classify model or an embeddings model serves `/v1/classify` or `/v1/embeddings` | Sidecar |
-| `tilert` (experimental) | One vLLM prefill server and one TileRT decode server | One token entry. The target has the two addresses. Its engine is in the sidecar crate | Sidecar |
+| `tilert` (experimental) | One vLLM prefill server and one TileRT decode server | One token entry. The target has the two addresses. Its plugin is in the sidecar crate | Sidecar |
 
 - **One plugin, two hosts.** A plugin lists the hosts that it supports. The engine crate is written
   one time. For a plugin that lists the two hosts, to move an engine from the sidecar host to the
@@ -1369,52 +1364,38 @@ The sidecars:
 - **What only a sidecar gives.** A follower node, LoRA load with no shared volume, the admission
   gate, and state that frontends share. The table of functions for each host has the list.
 
-### 10.2 The engine traits and the bridge
+### 10.2 The sidecar host and the runtime
 
-An engine crate can implement the engine traits in place of `connect`: a factory, and an engine
-object with the trait `LLMEngine` or `RawEngine`. One bridge, `TraitBridge`, in the common crate
-presents the factory of such a crate as a plugin with `connect`. So the hosts read one interface.
-The sidecars `vllm`, `sglang`, `trtllm`, `lpx`, `triton` and `tilert` use the engine traits.
+The sidecar worker is host code. It uses the Dynamo runtime: the discovery, the request plane and
+the event plane. A plugin gives data, and the worker publishes it. So a plugin has no runtime code,
+and it is the same on the two hosts.
 
-| Engine traits | What the bridge gives to the host |
-|---|---|
-| The factory of the plugin, then `start` of each engine | `connect`. The bridge calls the factory and then `start`. If one of them gives an error, the bridge calls `cleanup` for each engine that it started, and `connect` gives the error |
-| A build result with a list of engines, each with its `WorkerConfig` | One entry for each engine |
-| A build result for a follower node: a task with no engine | A connection with no entries. The bridge runs the task with the runtime handle of the target. `lost` resolves when the task ends. `close` cancels the task |
-| `WorkerConfig` from the factory and `EngineConfig` from `start` | The description of the entry |
-| `generate` and `abort` of `LLMEngine` | `call` with the tokens payload. The bridge joins the head and the one item in to the request of the trait. A cancel of the call context gives `abort`, through the call wrapper (`EngineAdapter`) |
-| `generate`, `abort` and `tensor_model_config` of `RawEngine` | `call` with the JSON payload. The tensor configuration is in the description |
-| `readiness` | The readiness of the entry |
-| `engine_lost` | `lost` of the connection. It resolves with the error of the first engine that reports a loss |
-| `cleanup` | `close` calls `cleanup` of each engine, one time |
-| `kv_event_sources` | The KV event sources of the entry: ZMQ addresses, or a stream that the engine pushes |
-| `setup_metrics` | The load source of the entry. The bridge gives the engine its publisher and its metrics registry |
-| `health_check_payload` | The canary of the entry |
-| `supported_controls`, `validate_engine_control`, `engine_control`, `supported_updates`, `engine_update` | The controls of the entry |
-| `is_cleanup_request` | The field of the description that says which requests are release requests. A release request passes a full admission gate |
-| `on_endpoint_ready` | The bridge makes the endpoint from the runtime handle of the target and the names in the `WorkerConfig`. It calls the hook in `connect`, before the host registers the entry. The vLLM crate uses this hook: it publishes the cards of its LoRA adapters itself, so its entry gives no LoRA list. The crate owns what it publishes: its `cleanup` removes it. The runtime handle is on the sidecar host only, so a crate that uses this hook supports the sidecar host only |
-| `is_quiescent` | No part of an entry. The drain of a prefill worker uses its time budget |
+| Runtime function | What the plugin gives | What the worker does |
+|---|---|---|
+| Discovery | The description of each entry | It registers the model card and the endpoint of each entry. The frontend finds the worker there |
+| Request plane | `Serving::call` | It serves the endpoint. Each request is one `call` |
+| Event plane: KV events | The KV event sources of the entry | It publishes the events for the router of each frontend |
+| Event plane: load | The load source of the entry | It publishes the load values and the metrics |
+| Model cards of LoRA adapters | The LoRA list of the entry | It publishes one card for each adapter, and it removes the card when the adapter goes |
+| Health | The readiness and the canary of the entry | It follows the readiness. It sends the canary when the entry has no traffic |
+| Control routes | The controls of the entry | It serves the routes, and it owns the order of a hold |
+| Admission gate and drain | Which requests are release requests | It refuses a request above the limit. It drains when the process stops |
 
-- **The engine crate.** It has a `register` call, a factory and an engine object. The registry puts
-  each factory in the bridge. The sidecar runner has two entry points. `run_engine` is for a sidecar
-  with a plugin. `run` is for a sidecar whose engine object is in the sidecar crate: it makes the
-  bridge for that object.
-- **One host path.** The sidecar worker and the direct host read connections only. They have no
-  second path for the engine traits.
-- **A cancel during `connect`.** A factory is safe to cancel. `start` is not: the bridge lets a
-  `start` in flight complete. Then it calls `cleanup`, and `connect` ends.
-- **After a rejection.** If the host rejects the connection of a bridged crate, it calls `close`,
-  and `close` calls `cleanup`.
-- **Limits of the bridge.** A bridged entry has the tokens payload or the JSON payload, not the
-  frames payload. It takes one item in for a call, because the traits take one request. It gives no
-  LoRA list for the host to publish. A crate that needs one of these functions implements `connect`.
-- **New engines.** A new engine implements `connect`.
-- **`ActionEngine`** is not in the bridge. Its engines use the frames payload.
+- **No engine traits.** `LLMEngine`, `RawEngine` and `ActionEngine` are not a part of the interface.
+  Each engine crate implements `connect`: the sidecar crates and a new engine.
+- **The runtime handle.** The target of `connect` has a handle of the runtime on the sidecar host. A
+  plugin that uses the handle supports the sidecar host only, because the direct host has no shared
+  runtime.
+- **A follower node.** For a follower node of a multi-node engine, the plugin returns a connection
+  with no entries. The plugin runs the task of the node with the runtime handle. `lost` resolves
+  when the task ends, and `close` cancels the task.
+- **One runner.** The sidecar runner has one entry point. It takes a plugin.
+- **The direct host** uses process-local discovery, and its router is in the frontend process. So
+  the KV events and the load of an entry go to the router with no event plane.
 
 ## 11. Limits
 
 - An entry with the frames payload is served by the direct host only.
-- A bridged entry has no frames payload, and it takes one item in for a call.
 - A token call with many items in does not migrate. An SDK engine serves such a call only if it
   serves `GenerateStream`.
 - An OpenAI-compatible server keeps its tokenizer. So KV-aware routing, the prefill and decode split
