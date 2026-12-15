@@ -52,9 +52,9 @@
 <text class="d-lbl" x="722.0" y="181.5" text-anchor="middle">Readiness</text><text class="d-sub" x="722.0" y="197.5" text-anchor="middle">false: hold</text><text class="d-sub" x="722.0" y="211.5" text-anchor="middle">optional</text>
 <text class="d-lbl" x="869.0" y="181.5" text-anchor="middle">Optional parts</text><text class="d-sub" x="869.0" y="197.5" text-anchor="middle">KV, load, controls,</text><text class="d-sub" x="869.0" y="211.5" text-anchor="middle">canary, LoRAs</text>
 <text class="d-lbl d-mono" x="720.0" y="275.5" text-anchor="middle">Serving.call(head, stream in) → (head, stream out)</text><text class="d-sub" x="720.0" y="291.5" text-anchor="middle">one serving trait; the payload sets the types</text>
-<text class="d-lbl" x="568.0" y="358.5" text-anchor="middle">Payload: tokens</text><text class="d-sub" x="568.0" y="374.5" text-anchor="middle">one request in,</text><text class="d-sub" x="568.0" y="388.5" text-anchor="middle">token IDs out</text>
-<text class="d-lbl" x="720.0" y="358.5" text-anchor="middle">Payload: frames</text><text class="d-sub" x="720.0" y="374.5" text-anchor="middle">frames in,</text><text class="d-sub" x="720.0" y="388.5" text-anchor="middle">frames out</text>
-<text class="d-lbl" x="872.0" y="358.5" text-anchor="middle">Payload: JSON</text><text class="d-sub" x="872.0" y="374.5" text-anchor="middle">a JSON value in,</text><text class="d-sub" x="872.0" y="388.5" text-anchor="middle">JSON values out</text>
+<text class="d-lbl" x="568.0" y="358.5" text-anchor="middle">Payload: tokens</text><text class="d-sub" x="568.0" y="374.5" text-anchor="middle">typed items;</text><text class="d-sub" x="568.0" y="388.5" text-anchor="middle">Dynamo reads them</text>
+<text class="d-lbl" x="720.0" y="358.5" text-anchor="middle">Payload: frames</text><text class="d-sub" x="720.0" y="374.5" text-anchor="middle">opaque items;</text><text class="d-sub" x="720.0" y="388.5" text-anchor="middle">Dynamo forwards them</text>
+<text class="d-lbl" x="872.0" y="358.5" text-anchor="middle">Payload: JSON</text><text class="d-sub" x="872.0" y="374.5" text-anchor="middle">JSON values; a typed</text><text class="d-sub" x="872.0" y="388.5" text-anchor="middle">endpoint reads them</text>
 <rect class="d-pill" x="171.3" y="167" width="57.3" height="18" rx="9"/><text class="d-pilltxt" x="200" y="179.6" text-anchor="middle">connect</text>
 <rect class="d-pill" x="396.4" y="167" width="57.3" height="18" rx="9"/><text class="d-pilltxt" x="425" y="179.6" text-anchor="middle">returns</text></g>
 </svg>
