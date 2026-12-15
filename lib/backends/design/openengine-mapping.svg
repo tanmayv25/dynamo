@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 456" width="1000" height="456" class="ce" role="img" aria-labelledby="oe-title oe-desc">
 <title id="oe-title">OpenEngine and the connection interface</title>
-<desc id="oe-desc">How the OpenEngine contract fits the connection interface. The server information and the model information give the entries. The health names give readiness and loss. Generate is the call of a token entry. Abort is the cancel. KV event sources and load are optional parts. The encoder role and the declared operations give more entries.</desc>
+<desc id="oe-desc">How the OpenEngine contract fits the connection interface. The server information and the model information give the entries. The health names give readiness and loss. Generate is the call of a token entry. Abort is the cancel. KV event sources and load are optional parts. The encoder role gives one more entry. A new call for frames is the call of an entry with the bytes payload.</desc>
 <style>.ce{--bg:#ffffff;--frame:#d9dfd2;--panel:#ffffff;--ink:#1b2016;--muted:#586151;--line:#c6cdbd;--accent:#76B900;--edge:#7b8573;--zone:#eef3fa;--zone-line:#9bb3d1;--zone-ink:#3f5f86;--zone2:#f3f9e6;--zone3:#f7f4ee;--zone3-line:#c2b79f;}
 @media (prefers-color-scheme: dark){.ce{--bg:#14180f;--frame:#30372a;--panel:#1c2116;--ink:#e9eee1;--muted:#a4ad99;--line:#3c4434;--accent:#86cf00;--edge:#8b9581;--zone:#151d28;--zone-line:#43607f;--zone-ink:#a3c0e4;--zone2:#1b2610;--zone3:#211f19;--zone3-line:#5e5744;}}
 .ce text{font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;}
@@ -51,7 +51,7 @@
 <path id="oe-e6" class="d-edge" d="M420,405 L580,405" marker-end="url(#oe-ah)"/>
 <g><text class="d-zlbl d-zh3" x="32" y="34" text-anchor="start">OPENENGINE  ·  served by the engine or by its SDK</text>
 <text class="d-zlbl d-zh2" x="572" y="34" text-anchor="start">CONNECTION INTERFACE  ·  the openengine plugin</text>
-<text class="d-lbl d-mono" x="230.0" y="66.5" text-anchor="middle">GetServerInfo, GetModelInfo</text><text class="d-sub" x="230.0" y="82.5" text-anchor="middle">model, role, capabilities, schema revision</text>
+<text class="d-lbl d-mono" x="230.0" y="66.5" text-anchor="middle">GetServerInfo, GetModelInfo</text><text class="d-sub" x="230.0" y="82.5" text-anchor="middle">model, role, capabilities, schema revision; operations (new)</text>
 <text class="d-lbl" x="770.0" y="66.5" text-anchor="middle">connect() returns the entries</text><text class="d-sub" x="770.0" y="82.5" text-anchor="middle">one entry for each model and payload</text>
 <rect class="d-pill" x="462.5" y="60" width="75.0" height="18" rx="9"/><text class="d-pilltxt" x="500" y="72.6" text-anchor="middle">at connect</text>
 <text class="d-lbl d-mono" x="230.0" y="122.5" text-anchor="middle">Health: readiness, liveness</text><text class="d-sub" x="230.0" y="138.5" text-anchor="middle">the standard gRPC health service, with a watch</text>
@@ -69,7 +69,7 @@
 <text class="d-lbl d-mono" x="230.0" y="346.5" text-anchor="middle">Encoder.Encode</text><text class="d-sub" x="230.0" y="362.5" text-anchor="middle">the role ENCODER</text>
 <text class="d-lbl" x="770.0" y="346.5" text-anchor="middle">Entry with the role Encode</text><text class="d-sub" x="770.0" y="362.5" text-anchor="middle">for the encoder router of the frontend</text>
 <rect class="d-pill" x="474.3" y="340" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="500" y="352.6" text-anchor="middle">encode</text>
-<text class="d-lbl d-mono" x="230.0" y="402.5" text-anchor="middle">Operations (release R2)</text><text class="d-sub" x="230.0" y="418.5" text-anchor="middle">the engine&#x27;s own HTTP and WebSocket routes</text>
-<text class="d-lbl" x="770.0" y="402.5" text-anchor="middle">Entry with the payload bytes</text><text class="d-sub" x="770.0" y="418.5" text-anchor="middle">the relay forwards each call</text>
-<rect class="d-pill" x="474.3" y="396" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="500" y="408.6" text-anchor="middle">routes</text></g>
+<text class="d-lbl d-mono" x="230.0" y="402.5" text-anchor="middle">Operations.Call (new)</text><text class="d-sub" x="230.0" y="418.5" text-anchor="middle">frames in and frames out, for the engine&#x27;s own operations</text>
+<text class="d-lbl" x="770.0" y="402.5" text-anchor="middle">Engine.call, payload bytes</text><text class="d-sub" x="770.0" y="418.5" text-anchor="middle">one call for each exchange or session</text>
+<rect class="d-pill" x="474.3" y="396" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="500" y="408.6" text-anchor="middle">frames</text></g>
 </svg>

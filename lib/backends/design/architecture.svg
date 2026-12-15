@@ -72,7 +72,7 @@
 <text class="d-lbl" x="865.0" y="370.5" text-anchor="middle">Entry: bytes</text><text class="d-sub" x="865.0" y="386.5" text-anchor="middle">Engine.call</text><text class="d-sub" x="865.0" y="400.5" text-anchor="middle">frames in and out</text>
 <text class="d-lbl" x="325.0" y="524.5" text-anchor="middle">Description and health</text><text class="d-sub" x="325.0" y="540.5" text-anchor="middle">models, role, capabilities</text><text class="d-sub" x="325.0" y="554.5" text-anchor="middle">ready  ·  lost</text>
 <text class="d-lbl" x="595.0" y="524.5" text-anchor="middle">Token API</text><text class="d-sub" x="595.0" y="540.5" text-anchor="middle">token IDs,</text><text class="d-sub" x="595.0" y="554.5" text-anchor="middle">KV events</text>
-<text class="d-lbl" x="865.0" y="524.5" text-anchor="middle">Own routes</text><text class="d-sub" x="865.0" y="540.5" text-anchor="middle">HTTP, SSE,</text><text class="d-sub" x="865.0" y="554.5" text-anchor="middle">WebSocket</text>
+<text class="d-lbl" x="865.0" y="524.5" text-anchor="middle">Own operations</text><text class="d-sub" x="865.0" y="540.5" text-anchor="middle">its own HTTP server,</text><text class="d-sub" x="865.0" y="554.5" text-anchor="middle">or the OpenEngine call</text>
 <rect class="d-pill" x="206.3" y="292" width="57.3" height="18" rx="9"/><text class="d-pilltxt" x="235" y="304.6" text-anchor="middle">connect</text>
 <rect class="d-pill" x="365.7" y="292" width="98.6" height="18" rx="9"/><text class="d-pilltxt" x="415" y="304.6" text-anchor="middle">entries, state</text>
 <rect class="d-pill" x="569.3" y="292" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="595" y="304.6" text-anchor="middle">tokens</text>
@@ -81,5 +81,5 @@
 <rect class="d-pill" x="212.2" y="437" width="45.5" height="18" rx="9"/><text class="d-pilltxt" x="235" y="449.6" text-anchor="middle">reads</text>
 <rect class="d-pill" x="389.3" y="437" width="51.4" height="18" rx="9"/><text class="d-pilltxt" x="415" y="449.6" text-anchor="middle">health</text>
 <rect class="d-pill" x="575.2" y="437" width="39.6" height="18" rx="9"/><text class="d-pilltxt" x="595" y="449.6" text-anchor="middle">gRPC</text>
-<rect class="d-pill" x="812.8" y="437" width="104.5" height="18" rx="9"/><text class="d-pilltxt" x="865" y="449.6" text-anchor="middle">HTTP, WebSocket</text></g>
+<rect class="d-pill" x="789.1" y="437" width="151.7" height="18" rx="9"/><text class="d-pilltxt" x="865" y="449.6" text-anchor="middle">HTTP, WebSocket or gRPC</text></g>
 </svg>

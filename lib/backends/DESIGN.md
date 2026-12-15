@@ -217,7 +217,7 @@ interface in Dynamo: a connection with a list of entries.
 
 | Level | The engine has | Integration point | The author writes | Plugin | Payload | What has a version |
 |---|---|---|---|---|---|---|
-| 1 | No service | The OpenEngine backend SDK | One backend class. No Dynamo code | `openengine` | Tokens. Bytes for the routes that it declares | The OpenEngine schema revision |
+| 1 | No service | The OpenEngine backend SDK | One backend class. No Dynamo code | `openengine` | Tokens. Bytes for the operations that it declares | The OpenEngine schema revision |
 | 2 | An OpenAI-compatible service | The engines file | Configuration. No code | `openai` | Bytes. Chat and completions stay typed at the frontend | The `version` field of the engines file |
 | 3 | A native service | The plugin interface | A plugin crate in the Dynamo repository | Its own, for example `vllm`, `sglang`, `tokenspeed` | Tokens, or bytes | The Dynamo release |
 
@@ -227,7 +227,11 @@ The engine has a model and a scheduler, but no server. The author uses the OpenE
 The SDK serves the OpenEngine contract from the process of the engine.
 
 - The author writes one backend class: a description, `generate` and `abort`.
-- Optional: KV events, load, controls, the encoder role, and handlers for its own routes.
+- Optional: KV events, load, controls, the encoder role, and handlers for its own operations.
+- An operation is a route of the engine, for example a WebSocket session. Dynamo serves the route
+  to the client. The frames go to the handler through one OpenEngine call
+  ([section 8.1](#81-the-call-for-frames-new)).
+- The SDK has one gRPC server. It has no HTTP server.
 - Dynamo has one plugin for all such engines, `openengine`. The author writes no Dynamo code.
 - The entry has the tokens payload. So the engine gets each Dynamo function that it has the
   capability for.
@@ -250,19 +254,26 @@ class MyBackend(Backend):
     async def abort(self, request_id):
         self.engine.cancel(request_id)
 
+    # Optional: an operation of the engine.
+    # Dynamo serves the route to the client.
+    @operation("WS /v1/realtime")
+    async def realtime(self, head, frames):
+        async for frame in frames:
+            yield self.engine.step(frame)
+
 serve(MyBackend())   # the SDK owns the server
 ```
 
-![Level 1. An engine with no service uses the OpenEngine backend SDK. The author writes one backend class. The SDK serves OpenEngine over gRPC. The openengine plugin of Dynamo connects and returns a token entry. KV events and load go to the router.](design/level-1-no-service.svg)
+![Level 1. An engine with no service uses the OpenEngine backend SDK. The author writes one backend class. The SDK serves OpenEngine over gRPC. The openengine plugin of Dynamo connects and returns a token entry. KV events and load go to the router. The operations of the engine use one OpenEngine call for frames, so the SDK has no HTTP server.](design/level-1-no-service.svg)
 
 *Figure 4. Level 1: an engine with no service. Dashed lines are optional parts.*
 
 1. **What the author writes.** The engine has no server. The author writes one backend class: a description, generate and abort. The author writes no Dynamo code.
-2. **The SDK serves.** The SDK owns the gRPC server, the health names, the identity, the checks of each request and the drain. It serves the OpenEngine contract.
+2. **The SDK serves.** The SDK owns one gRPC server, the health names, the identity, the checks of each request and the drain. It serves the OpenEngine contract. It has no HTTP server.
 3. **connect.** The openengine plugin reads the server information, the model information and the health. It returns one token entry for the model.
 4. **A request.** Dynamo applies the chat template and the tokenizer. The entry calls Generate with token IDs. Token IDs come back as a stream, and Dynamo makes the text.
 5. **All functions.** KV events and load go to the router. So the engine gets KV-aware routing, the prefill and decode split, and migration.
-6. **Own routes.** The backend can also declare its own HTTP and WebSocket routes. Then the same connection gives a second entry, with the bytes payload. The same router selects its replica.
+6. **Own operations.** The backend can also declare its own routes, for example a WebSocket session. Dynamo serves the route to the client. The entry with the bytes payload sends the frames through one OpenEngine call. The same router selects its replica.
 
 ### 6.2 Level 2: an engine with an OpenAI-compatible service
 
@@ -371,7 +382,7 @@ one report at setup: each function, on or off, with the reason.
 | Prefill and decode split | Yes | No | Yes |
 | Migration after the first token | Yes | No | Yes |
 | Usage and the time to the first token | Yes | In part: for chat and completions | Yes |
-| The engine's own HTTP and WebSocket routes | Yes, as declared operations | Yes | In part: if the plugin gives a bytes entry |
+| The engine's own routes, HTTP and WebSocket | Yes, through the OpenEngine call for frames | Yes | In part: if the plugin gives a bytes entry |
 | Session affinity for a route that keeps state | Yes, on a bytes entry | Yes | In part: on a bytes entry |
 
 ### 6.5 Versions of the integration points
@@ -393,7 +404,7 @@ shape needs no new trait.
 
 1. **One in, one out.** A JSON request is one frame in. Its reply is one frame out. The head has the verb, the path, the headers and the model name.
 2. **One in, many out.** An SSE reply or an audio reply is many frames out. The payload can be JSON, audio, multipart or bytes. A token request has this shape too: one request in, token IDs out.
-3. **Many in, many out.** A WebSocket session, for example /v1/realtime, sends frames in the two directions at the same time. The whole session is one call.
+3. **Many in, many out.** A WebSocket session, for example /v1/realtime, sends frames in the two directions at the same time. The whole session is one call. For an SDK engine it is one OpenEngine stream.
 4. **One replica for a call.** The router selects the replica one time, at the start of the call. A call stays on its replica. A route that needs state from an earlier call uses session affinity: the header x-dynamo-session-id keeps the session on one replica.
 5. **The end of a call.** A client that drops cancels the call. When the host withdraws a replica, an open WebSocket session gets the close code 1012.
 
@@ -407,12 +418,15 @@ shape needs no new trait.
 
 - A WebSocket session is one call. The frames in and the frames out are two streams that run at the
   same time.
+- The engine side of a byte call follows the level. An engine with its own server gets an HTTP
+  request or a WebSocket. An SDK engine gets one OpenEngine stream of frames.
 - The router selects the replica one time, at the start of the call. Then the call stays on that
   replica.
 - The relay does not read a frame. The plugin can read it: the plugin of a stock server forwards
   each frame, and the robot-policy plugin converts it.
 - The tokens payload has one request in today. The call has a place for a stream in, but a token
-  engine that takes a stream in is not designed here.
+  engine that takes a stream in is not designed here. OpenEngine gets no token call with a stream
+  in.
 - Dynamo cannot recover a byte session after a loss, because it does not read the frames. The
   client connects again.
 
@@ -422,7 +436,7 @@ OpenEngine is a gRPC contract between an engine and a serving framework. In this
 integration point for an engine with no service. The SDK is on the engine side. The `openengine`
 plugin is on the Dynamo side.
 
-![How the OpenEngine contract fits the connection interface. The server information and the model information give the entries. The health names give readiness and loss. Generate is the call of a token entry. Abort is the cancel. KV event sources and load are optional parts. The encoder role and the declared operations give more entries.](design/openengine-mapping.svg)
+![How the OpenEngine contract fits the connection interface. The server information and the model information give the entries. The health names give readiness and loss. Generate is the call of a token entry. Abort is the cancel. KV event sources and load are optional parts. The encoder role gives one more entry. A new call for frames is the call of an entry with the bytes payload.](design/openengine-mapping.svg)
 
 *Figure 8. OpenEngine and the connection interface. Each row is one part of the contract and the part of the interface that it fills.*
 
@@ -431,7 +445,7 @@ plugin is on the Dynamo side.
 3. **Generate.** Each token request is one Generate stream. A cancel of the call sends Abort with the request id.
 4. **KV events and load.** An engine that has KV events and load gives their sources. They are optional parts of the entry. The router uses them.
 5. **Encoder.** An engine with the role ENCODER gives an entry with the role Encode. The encoder router of the frontend sends the media to it.
-6. **Own routes.** An SDK engine can declare its own HTTP and WebSocket routes as operations. They give a second entry, with the bytes payload. Before release R2 the engines file lists them.
+6. **Own operations.** An SDK engine declares its own operations in the server information. They give a second entry, with the bytes payload. Each call is one stream of frames in each direction. The operation list and this call are additions to OpenEngine.
 
 | OpenEngine 0.2.2 | Connection interface | Note |
 |---|---|---|
@@ -442,14 +456,91 @@ plugin is on the Dynamo side.
 | `Control.GetKvEventSources`, `Control.GetLoad` | The KV events and the load of an entry | Optional. |
 | `Encoder.Encode`, the role `ENCODER` | An entry with the role Encode | |
 | `Control.LoadLora`, `UnloadLora`, `ListLoras` | The controls of an entry | See the open points. |
-| Operations in the server information | A second entry, with the bytes payload | Not in 0.2.2. It is an addition for a later release. Before that the engines file lists them. |
+| Operations in the server information (new) | The registration of a second entry, with the bytes payload | Not in 0.2.2. The engine declares each route, its model rule and if it keeps state. |
+| `Operations.Call` (new) | `Engine::call` with the bytes payload | Not in 0.2.2. One stream of frames in each direction for each exchange or session. |
 
-- **The SDK owns** the gRPC server, the health names, the identity, the checks of each request, one
-  terminal event for each stream, the abort list, the drain and the status codes.
+- **The SDK owns** one gRPC server, the health names, the identity, the checks of each request, one
+  terminal event for each stream, the abort list, the drain and the status codes. It has no HTTP
+  server.
 - **OpenEngine can change.** The additions for this design are in later releases: operations in the
-  server information, typed sleep, wake and pause calls, and a lifecycle state.
+  server information, the call for frames, typed sleep, wake and pause calls, and a lifecycle
+  state.
 - **The limit.** An engine with a different token protocol uses level 3, or it adds an OpenEngine
-  endpoint.
+  endpoint. An engine with its own HTTP or WebSocket server uses level 2 or level 3, not the call
+  for frames.
+
+### 8.1 The call for frames (new)
+
+OpenEngine 0.2.2 has token requests only: one request in, a stream out. No call takes a stream in.
+So an SDK engine cannot serve a session such as `/v1/realtime` through the contract.
+
+The design adds one call. It is the image of `Engine::call` with the bytes payload: a head and
+frames go in, a head and frames come out. Dynamo does not read the frames.
+
+```proto
+// Sketch. Not in OpenEngine 0.2.2.
+// The names and the fields are not final.
+service Operations {
+  // One call for each exchange or session.
+  rpc Call(stream Frame) returns (stream Frame);
+}
+
+message Frame {
+  oneof kind {
+    CallHead  head       = 1;  // first, from Dynamo
+    ReplyHead reply_head = 2;  // first, from the engine
+    string    text       = 3;
+    bytes     binary     = 4;
+    Close     close      = 5;  // last, each direction
+  }
+}
+
+message CallHead {
+  string operation = 1;        // a declared operation
+  string model = 2;
+  string method = 3;
+  string path = 4;             // with the query
+  map<string, string> headers = 5;
+}
+
+message ReplyHead {
+  uint32 status = 1;
+  map<string, string> headers = 2;
+  string subprotocol = 3;
+}
+
+message Close {
+  uint32 code = 1;
+  string reason = 2;
+}
+```
+
+Rules:
+
+- **One stream is one call.** The first message in each direction is a head. Then the frames
+  follow. A close is the last message.
+- **Cancel.** Dynamo cancels the gRPC call. The handler of the engine stops.
+- **Flow control.** HTTP/2 gives it. A large body goes in more than one frame.
+- **Optional.** An engine with no operations of its own does not serve this service.
+- **Declared.** The engine lists its operations in the server information: the route, the model
+  rule, and if the route keeps state on one replica. Dynamo serves each route to the client.
+
+Why one call, and not an HTTP server in the SDK:
+
+- An SDK engine has one server and one contract. The author writes a handler, not a WebSocket
+  server.
+- One contract has a version and a conformance test. Two servers in one process have two.
+- The call fits the interface with no conversion: one stream is one `call`.
+- Dynamo has this pattern today. The robot-policy plugin ends the WebSocket in the frontend and
+  speaks gRPC to its scheduler.
+
+The cost:
+
+- Only a client that speaks OpenEngine can reach an operation of an SDK engine. A plain WebSocket
+  tool cannot. The SDK must give a test client.
+- OpenEngine gets a part that it does not type. This part must stay small: a head, text and binary
+  frames, and a close.
+- A call that is published stays in the contract.
 
 ## 9. What changes against the code of today
 
@@ -465,6 +556,7 @@ plugin is on the Dynamo side.
 | A configuration that the host rejects is not tried again | The host tries again slowly, because a remote engine can change |
 | The token interface is one in, many out. Many in, many out is a separate trait | One method has the two shapes |
 | Each typed endpoint of a model has a router for its own request type. A call with a stream in is selected by round robin or at random only | One router path for the two payloads. A byte call is selected by load or by session affinity |
+| OpenEngine 0.2.2 has no call with a stream in. It has token requests only | One new OpenEngine call carries frames in the two directions, for the operations of an SDK engine |
 
 The move covers each engine crate (vLLM, SGLang, TensorRT-LLM, LPX, Triton, robot policy), the
 mocker example, the Python binding, the two hosts, and the crates of the open pull requests for the
@@ -494,6 +586,9 @@ entry, the single serving trait or the router path of a byte call against the so
 - A route that keeps state on one replica uses the session affinity of the router
   (the header `x-dynamo-session-id`).
 - A new engine with no service uses an OpenEngine backend SDK.
+- An SDK engine serves its own operations through one OpenEngine call for frames. The SDK has no
+  HTTP server. An engine with its own server keeps HTTP and WebSocket.
+- OpenEngine gets no token call with a stream in.
 - The three integration points, each with a version and a capability report.
 - TokenSpeed and the encoder role are in scope.
 
@@ -508,7 +603,9 @@ entry, the single serving trait or the router path of a byte call against the so
 5. The router of today selects among the replicas of one model. For a byte call it needs three
    additions: the candidate entries of the operation as an input, selection by load on the path for
    a stream in, and a rule for a route that names no model.
-6. The names in the code are working names.
+6. The fields of the call for frames, and the OpenEngine release that adds it. The rules of
+   OpenEngine for a new call were not read.
+7. The names in the code are working names.
 
 **Limits.**
 
