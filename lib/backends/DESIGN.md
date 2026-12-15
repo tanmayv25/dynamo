@@ -319,8 +319,6 @@ The table gives what the host does for each event of a call, and what the client
 - **Backpressure.** The plugin pulls the stream in. The relay reads from the client only when the
   plugin pulls. A body that the HTTP service buffers for a model rule is read before the router
   selects.
-- **A limit.** A WebSocket session that the engine ends with a close code other than 1012 starts no
-  pass-over. Dynamo does not know if such a close is an error.
 
 ### 4.5 Terms and identifiers
 
@@ -380,17 +378,11 @@ Rules:
   `connect` reported is still true. The router places no new call on the entry. Open calls continue.
   The model card stays. One kind of call still goes to an entry on hold: a call of a session that is
   bound to the replica.
-- **Loss.** What `connect` reported can be stale. The host withdraws each entry of the engine and
-  builds the connection again.
 - **Time limits.** `connect` and `close` have a time limit ([section 5.2](#52-time-limits)). The
   host cancels a `connect` when the host stops.
-- **No stale facts.** Each connection reads the engine again: its identity, its model, its role and
-  its KV sources.
 - **Rejected description.** The host checks each connection ([section
   5.4](#54-what-the-host-accepts)). If it rejects what the engine reports, it prints the reason and
   tries again slowly.
-- **Two hosts, one contract.** The frontend in direct mode runs the loop in its process. On the
-  sidecar host the loop is the process and its supervisor.
 
 ### 5.1 Where the loop runs
 
@@ -493,12 +485,12 @@ The engine has a model and a scheduler, but no server. The author uses the OpenE
 The SDK serves the OpenEngine contract from the process of the engine.
 
 - The author writes one backend class: a description, `generate` and `abort`.
-- Optional: KV events, load, controls, the encoder role, and handlers for its own operations.
+- Optional: KV events, load, controls, the encoder role, a token input in parts, and handlers for
+  its own operations.
 - KV events go through the OpenEngine stream `SubscribeKvEvents`. The SDK has no second port.
 - An operation is a route of the engine, for example a WebSocket session. Dynamo serves the route
   to the client. The frames go to the handler through one OpenEngine stream
   ([section 8.1](#81-the-frames-exchange)).
-- The SDK has one gRPC server. It has no HTTP server.
 - Dynamo has one plugin for all such engines, `openengine`. The author writes no Dynamo code.
 - The entry has the tokens payload. So the engine gets each Dynamo function that it has the
   capability for.
@@ -562,7 +554,9 @@ change. The operator adds a group to the engines file.
 - The entry has the frames payload. Its operations are the routes of the server.
 - Chat and completions stay typed at the frontend. Dynamo checks the request and reads usage from
   the reply.
-- Other routes pass through: speech, images, video, realtime.
+- The other default operations pass through the relay: embeddings, speech, transcription, images and
+  realtime. A route that is not a default operation is a key of the group, for example the video
+  routes of the example.
 - A route that keeps state on one replica uses session affinity.
 
 ```yaml
@@ -576,7 +570,7 @@ groups:
       - http://omni-1.omni:8091
     operations:
       add:
-        - route: POST /v1/audio/speech
+        - route: POST /v1/videos
           model: json:model
         - route: GET /v1/videos/{video_id}
           model: none
@@ -744,7 +738,7 @@ groups:
       - http://omni-0.omni:8091
     operations:
       add:
-        - route: POST /v1/audio/speech
+        - route: POST /v1/videos
           model: json:model
         - route: GET /v1/videos/{video_id}
           model: none
@@ -785,14 +779,29 @@ The model rules:
 | `form:<field>` | A field of a form body | The HTTP service buffers it |
 | `none` | Nowhere. Each ready entry that declares the operation is a candidate | Goes through as a stream |
 
+The default operations of the `openai` plugin:
+
+| Route | Model rule | Served by |
+|---|---|---|
+| `POST /v1/chat/completions` | The JSON field `model` | The typed handler (`typed_families`: `chat`) |
+| `POST /v1/completions` | The JSON field `model` | The typed handler (`typed_families`: `completions`) |
+| `POST /v1/embeddings` | The default | The relay |
+| `POST /v1/audio/speech` | The default | The relay |
+| `POST /v1/audio/transcriptions` | The default | The relay |
+| `POST /v1/audio/translations` | The default | The relay |
+| `POST /v1/images/generations` | The default | The relay |
+| `POST /v1/images/edits` | The default | The relay |
+| `WS /v1/realtime` | `query:model` | The relay |
+
 - **The buffer.** A rule that reads the body buffers it, to the body limit of the frontend at most
   (45 MiB by default). A larger body gets the status 413. A WebSocket operation uses a rule that
   does not read the body.
 - **One rule for an operation.** Dynamo applies the model rule before it knows the replica. So each
   entry that declares an operation declares the same rule.
-- **The default operations.** A stock server declares nothing. So the `openai` plugin has a table of
-  default operations: the routes of the OpenAI API that it knows. The table is a part of the plugin
-  and has the version of the Dynamo release. The capability report lists the operations in effect.
+- **The default operations.** A stock server declares nothing. So the `openai` plugin has the table
+  of default operations. The table is a part of the plugin and has the version of the Dynamo
+  release. A route that is not in the table is an `operations.add` key of the group. The capability
+  report lists the operations in effect.
 - **Who applies the keys.** The plugin gets `settings`, and `worker` in the target. The host applies
   `operations`, `typed_families` and `forward_headers` to the description that the plugin returns.
 - **An SDK engine** declares its operations itself. Its group has no `operations` key.
@@ -833,9 +842,9 @@ many items go in and come out. The two are independent.
   `SingleOut`, `ManyOut`). The router and the ingress of the request plane have a dispatch for a
   stream in. So each payload uses the same transport.
 - **The shape of a call comes from its route.** A typed handler of the frontend sends one item in. A
-  session route sends many. The plugin and the wire of the engine must carry the shape: `Generate`
-  of OpenEngine carries one item in, and `Frames.Exchange` carries each shape. An entry declares
-  only the shapes that its engine can serve.
+  session route sends many. The plugin and the wire of the engine must carry the shape. For
+  OpenEngine, `Generate` carries one item in, `GenerateStream` carries many items in, and
+  `Frames.Exchange` carries each shape. An entry declares only the shapes that its engine can serve.
 - **Functions and the shape.** The router selects the replica one time, at the start of the call,
   for each shape. Then the call stays on that replica. For a token call the router reads the token
   IDs of the first item in. Cancel, pass-over, hold and drain are the same for each shape. Migration
@@ -873,6 +882,7 @@ plugin is on the Dynamo side.
 | `Control.GetServerInfo`, `Control.GetModelInfo` | Not used by the plugin | The description of the watch stream has the same messages |
 | `grpc.health.v1.Health`: `readiness`, `liveness` | Not used by the plugin | For the probes of Kubernetes. They agree with the state of the watch stream |
 | `Inference.Generate` | `Serving::call` with the tokens payload | One stream for each request |
+| `Inference.GenerateStream` (an addition) | `Serving::call` with the tokens payload and many items in | Optional: [section 8.5](#85-a-token-call-with-a-stream-in) |
 | `Control.Abort` | The cancel of the call | By request id |
 | `Control.SubscribeKvEvents` | The KV events of an entry: a stream that the plugin pushes | On the two hosts. The SDK uses it |
 | `Control.GetKvEventSources` | The KV events of an entry: ZMQ addresses | For an engine that has ZMQ publishers of its own. The plugin uses them only if the engine has no event stream |
@@ -888,13 +898,12 @@ plugin is on the Dynamo side.
 
 - **The SDK owns** one gRPC server, the watch stream, the health names, the identity, the checks of
   each request, one terminal event for each stream, the abort list, the drain and the status codes.
-  It has no HTTP server and no second port.
 - **The `trtllm` and `lpx` plugins** speak OpenEngine too. They are plugins of their own, on the
   same client code, because their engines differ from the standard contract. The pin on a schema
   release for encoder routing is in `trtllm`.
-- **Additions to OpenEngine.** The interface uses four additions to OpenEngine 0.2.2: the watch
-  stream with the lifecycle state, the control calls, the operations in the description, and the
-  frames exchange. It also adds rules to the specification ([section
+- **Additions to OpenEngine.** The interface uses five additions to OpenEngine 0.2.2: the watch
+  stream with the lifecycle state, the control calls, the operations in the description, the frames
+  exchange, and the token call with a stream in. It also adds rules to the specification ([section
   8.4](#84-rules-that-the-design-adds-to-the-specification)).
 - **The limit.** An engine with a different token protocol needs a native plugin, or it adds an
   OpenEngine endpoint. An engine with its own HTTP or WebSocket server is an OpenAI-compatible
@@ -1108,6 +1117,45 @@ The conformance suite tests these rules. OpenEngine 0.2.2 does not state them.
 | Identity | `instance_id` is the same for one life of the engine and new after a restart |
 | KV events | A client uses `SubscribeKvEvents` if the engine serves it. If not, it uses the ZMQ sources of `GetKvEventSources` |
 
+### 8.5 A token call with a stream in
+
+`Generate` carries one request in. An engine that takes its token input in parts serves a second
+call. It is the image of `Serving::call` with the tokens payload and many items in.
+
+```proto
+// An addition to OpenEngine 0.2.2. Optional.
+service Inference {
+  rpc GenerateStream(stream GenerateInput) returns (stream GenerateResponse);
+}
+
+message GenerateInput {
+  oneof input {
+    GenerateRequest request = 1;        // first: the request, as Generate takes it
+    InputPart part = 2;                 // then: more input for the same request
+  }
+}
+
+message InputPart {
+  repeated uint32 token_ids = 1;
+}
+```
+
+Rules:
+
+- **Declared.** The `ModelInfo` of a model has the field `supports_input_stream`. Only then the
+  plugin gives the token entry the shape many in.
+- **The first message is the request.** It has the values of the call and the first token IDs. The
+  router reads these token IDs to select the replica.
+- **Each later message adds input.** Its token IDs follow the input that the engine has. The end of
+  the stream in is the end of the input.
+- **The reply** is the reply of `Generate`: token chunks, then one last event.
+- **Cancel and refusal** are as for `Generate`: `Abort` with the request id, and the statuses of
+  [section 8.4](#84-rules-that-the-design-adds-to-the-specification).
+- **No migration.** A call with many items in ends with the error
+  ([section 7](#7-streams-many-in-many-out)).
+- **Optional.** An engine that takes its input in one item does not serve this call. The plugin
+  then uses `Generate`.
+
 ## 9. Conformance
 
 Each integration point has a conformance suite. A suite is the contract of its point as a set of
@@ -1194,6 +1242,7 @@ suite runs a profile only for a subject that declares the capability.
 | `load` | A load source | Load values arrive for each rank. A call in flight is in the values | SDK engine, plugin |
 | `prefill-decode` | The prefill role or the decode role | A prefill call gives the handoff data. A decode call takes the data and continues the request | SDK engine, plugin |
 | `encoder` | The encode role | An encode call gives one result. A release request frees the result | SDK engine, plugin |
+| `input-stream` | A token entry with many items in | The engine takes the input in parts. The reply has token chunks and one last event. A cancel ends the stream | SDK engine, plugin |
 | `lora` | LoRA updates | Load, list and unload. The LoRA list of the entry follows each change. No open call stops | SDK engine, plugin |
 | `controls` | Controls | `validate` does not change the engine. A control of the kind `hold-before` gives a hold. A control of the kind `resume-after` ends the hold. The engine refuses a name that it does not list | SDK engine, plugin |
 | `operations` | An entry with the frames payload | Each operation answers. The head is first in each direction, and the close is last. The entry serves each shape that it declares. A cancel ends the exchange | SDK engine, server, plugin |
@@ -1310,8 +1359,6 @@ The sidecars:
 | `triton` | KServe v2, over gRPC and HTTP | One JSON entry for each model. A classify model or an embeddings model serves `/v1/classify` or `/v1/embeddings` | Sidecar |
 | `tilert` (experimental) | One vLLM prefill server and one TileRT decode server | One token entry. The target has the two addresses. Its engine is in the sidecar crate | Sidecar |
 
-- **The deployment.** The pod has the engine and its sidecar. The frontend finds the worker in the
-  shared discovery, and the request goes through the request plane.
 - **One plugin, two hosts.** A plugin lists the hosts that it supports. The engine crate is written
   one time. For a plugin that lists the two hosts, to move an engine from the sidecar host to the
   direct host is a change of the deployment, not of the plugin. The functions of the two hosts
@@ -1321,7 +1368,6 @@ The sidecars:
   kinds runs a frontend for each kind.
 - **What only a sidecar gives.** A follower node, LoRA load with no shared volume, the admission
   gate, and state that frontends share. The table of functions for each host has the list.
-- **What a sidecar does not serve.** An entry with the frames payload.
 
 ### 10.2 The engine traits and the bridge
 
@@ -1369,8 +1415,8 @@ The sidecars `vllm`, `sglang`, `trtllm`, `lpx`, `triton` and `tilert` use the en
 
 - An entry with the frames payload is served by the direct host only.
 - A bridged entry has no frames payload, and it takes one item in for a call.
-- A token call with many items in does not migrate. An SDK engine serves a token call with one item
-  in, because `Generate` of OpenEngine carries one request.
+- A token call with many items in does not migrate. An SDK engine serves such a call only if it
+  serves `GenerateStream`.
 - An OpenAI-compatible server keeps its tokenizer. So KV-aware routing, the prefill and decode split
   and token migration are off for it.
 - On the direct host, call counts and session bindings are for each frontend. They are not synced
