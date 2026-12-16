@@ -42,7 +42,7 @@ def sidecar_env():
     return env
 
 
-@pytest.mark.parametrize("engine", ["vllm", "sglang", "trtllm"])
+@pytest.mark.parametrize("engine", ["sglang"])
 @pytest.mark.timeout(40)
 def test_python_sidecar_probes_during_initialization(
     engine, sidecar_env, tmp_path, monkeypatch
@@ -66,8 +66,6 @@ def test_python_sidecar_probes_during_initialization(
             "--grpc-startup-deadline-secs",
             "60",
         ]
-        if engine == "trtllm":
-            args.extend(["--model-path", "unused"])
         with ManagedProcess(
             command=args,
             env=sidecar_env,

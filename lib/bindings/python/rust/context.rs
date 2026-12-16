@@ -4,9 +4,8 @@
 // `Context` wraps `AsyncEngineContext` for PyO3 — exposes cancellation,
 // trace identity, and span access for engine observability.
 //
-// Engine code reaches the observability surface through the
-// `dynamo.common.backend.telemetry` facade, which is itself a thin wrapper
-// over [`Context::current_span`] / [`Context::start_span`]. Both return a
+// Engine code reaches the observability surface through
+// [`Context::current_span`] / [`Context::start_span`]. Both return a
 // unified [`SpanProxy`] handle whose `set_attribute` / `add_event` /
 // `set_status` operations mirror the OTel `Span` API.
 
@@ -58,9 +57,7 @@ fn warn_bridge_missing_once(method: &str) {
 /// the disagg first-token signal, and the captured `engine.generate` span.
 ///
 /// The span is private — engine code reaches it via [`Context::current_span`]
-/// (the auto-span proxy) or [`Context::start_span`] (a child span). The
-/// facade in `dynamo.common.backend.telemetry` is a one-line wrapper around
-/// those methods.
+/// (the auto-span proxy) or [`Context::start_span`] (a child span).
 #[derive(Clone)]
 #[pyclass(from_py_object)]
 pub struct Context {
@@ -231,9 +228,8 @@ impl Context {
         self
     }
 
-    /// Attach the `engine.generate` span. Called by `PyLLMEngine::generate`
-    /// after capturing `Span::current()` outside the spawn_blocking boundary.
-    /// See `lib/bindings/python/rust/backend.rs` for the invariant.
+    /// Attach the `engine.generate` span. The caller captures
+    /// `Span::current()` outside the spawn_blocking boundary.
     pub fn with_span(mut self, span: tracing::Span) -> Self {
         self.span = Some(span);
         self
@@ -443,9 +439,6 @@ impl Context {
     /// that engine attributes / events should attach to. Always returns a
     /// `SpanProxy`; when no parent was plumbed in (test contexts) or the
     /// OTel bridge isn't installed, the proxy is a silent no-op.
-    ///
-    /// Prefer the `dynamo.common.backend.telemetry.current_span(context)`
-    /// facade in engine code — it's the documented surface.
     fn current_span(&self) -> SpanProxy {
         match &self.span {
             Some(span) if span.context().span().span_context().is_valid() => SpanProxy {
@@ -469,9 +462,7 @@ impl Context {
     /// `__exit__` / `close()` / drop.
     ///
     /// Returns a no-op proxy when no parent was plumbed in or the bridge
-    /// isn't installed. Prefer the
-    /// `dynamo.common.backend.telemetry.start_span(context, name)` facade
-    /// in engine code.
+    /// isn't installed.
     #[pyo3(signature = (name, attrs=None))]
     fn start_span(&self, name: &str, attrs: Option<&Bound<'_, PyDict>>) -> PyResult<SpanProxy> {
         let Some(parent) = &self.span else {

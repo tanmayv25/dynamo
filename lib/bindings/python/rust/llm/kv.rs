@@ -1439,29 +1439,6 @@ fn depythonize_kv_event_inputs(events: &Bound<'_, PyAny>) -> PyResult<Vec<KvEven
 }
 
 impl KvEventPublisher {
-    /// Wrap an already-constructed Rust publisher as the Python pyclass.
-    ///
-    /// Used by the Backend SDK bridge (`crate::backend`) so the Worker
-    /// can hand a publisher built from a [`PushSource`] back to the Python
-    /// engine without going through the Python-side `__init__` (which
-    /// requires an `Endpoint` and rebuilds the publisher from scratch).
-    pub(crate) fn from_arc(
-        inner: Arc<dynamo_backend_common::kv_publisher::KvEventPublisher>,
-        dp_rank: DpRank,
-    ) -> Self {
-        let kv_block_size = inner.kv_block_size() as usize;
-        Self {
-            inner,
-            kv_block_size,
-            dp_rank,
-            warning_count: Arc::new(AtomicU32::new(0)),
-            // This bridge has no placeholder-token configuration. Python callers
-            // can set one through the public constructor when needed.
-            image_token_id: None,
-            video_token_id: None,
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn stored_event(
         &self,

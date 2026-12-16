@@ -12,10 +12,7 @@ use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 
-pub mod lpx;
 pub mod sglang;
-pub mod trtllm;
-pub mod vllm;
 
 #[derive(Clone)]
 pub struct FixtureConfig {

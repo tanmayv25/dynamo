@@ -4,7 +4,6 @@
 //! PyO3 bindings for registering Prometheus exposition callbacks.
 
 use pyo3::prelude::*;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::rs::metrics::{MetricsHierarchy, PrometheusExpositionFormatCallback};
@@ -127,50 +126,5 @@ impl RuntimeMetrics {
             .get_metrics_registry()
             .add_typed_callback(wrap_py_typed_callback(callback, "RuntimeMetrics"));
         Ok(())
-    }
-}
-
-/// Metrics-only handle passed to `LLMEngine.register_prometheus`.
-/// Exposes `register_prometheus_expfmt_callback` plus the precomputed
-/// `auto_labels` dict. Must not be retained past the hook's return.
-#[pyclass(module = "dynamo._core.backend", name = "EngineMetrics")]
-pub struct EngineMetrics {
-    hierarchy: Arc<dyn MetricsHierarchy>,
-    auto_labels: Arc<HashMap<String, String>>,
-}
-
-impl EngineMetrics {
-    /// Construct from the Rust `EngineMetrics` the Worker holds.
-    /// Shares both `Arc`s — no copies.
-    pub fn from_rust(inner: &dynamo_backend_common::EngineMetrics) -> Self {
-        Self {
-            hierarchy: inner.hierarchy().clone(),
-            auto_labels: inner.auto_labels().clone(),
-        }
-    }
-}
-
-#[pymethods]
-impl EngineMetrics {
-    /// Register a callback returning Prometheus exposition text.
-    /// Mirrors `RuntimeMetrics.register_prometheus_expfmt_callback`.
-    fn register_prometheus_expfmt_callback(&self, callback: Py<PyAny>) -> PyResult<()> {
-        self.hierarchy
-            .get_metrics_registry()
-            .add_expfmt_callback(wrap_py_expfmt_callback(callback, "EngineMetrics"));
-        Ok(())
-    }
-
-    fn register_prometheus_typed_callback(&self, callback: Py<PyAny>) -> PyResult<()> {
-        self.hierarchy
-            .get_metrics_registry()
-            .add_typed_callback(wrap_py_typed_callback(callback, "EngineMetrics"));
-        Ok(())
-    }
-
-    /// Precomputed hierarchy + model labels for the `gather_with_labels` helper.
-    #[getter]
-    fn auto_labels(&self) -> HashMap<String, String> {
-        (*self.auto_labels).clone()
     }
 }

@@ -745,9 +745,6 @@ class Context:
         ``set_attribute`` / ``add_event`` / ``set_status`` on the parent
         span. Returns a silent no-op proxy when no parent was plumbed in
         (test contexts) or the OTel bridge isn't installed.
-
-        Engines normally reach this through
-        ``dynamo.common.backend.telemetry.current_span(context)``.
         """
         ...
 
@@ -758,9 +755,6 @@ class Context:
         Open a child span under ``engine.generate`` with a dynamic name.
         The returned ``SpanProxy`` is a context manager — the span ends on
         ``__exit__`` / ``close()`` / drop.
-
-        Engines normally reach this through
-        ``dynamo.common.backend.telemetry.start_span(context, name)``.
         """
         ...
 
@@ -3419,12 +3413,12 @@ class EntrypointArgs:
             default_chat_template_kwargs: Chat template kwargs that the frontend applies
                 under each request's own kwargs, for every discovered model
             direct_backend: Engine type the frontend dials directly: a linked engine
-                plugin, such as "sglang" or "policy-scheduler"; set only in --direct
+                plugin, such as "sglang"; set only in --direct
                 mode, where the dynamic engine serves the external engines listed in
                 engine_urls instead of discovered workers. An unknown type, or one
                 that does not support direct mode, raises ValueError
             engine_urls: Engine gRPC endpoints in --direct mode: one per SGLang node,
-                where each engine reports its own role, or one per policy-scheduler replica
+                where each engine reports its own role
             native_tool_call_parser: Tool call parser override for the native chat processor
             native_reasoning_parser: Reasoning parser override for the native chat processor
         """
@@ -3592,163 +3586,11 @@ class SelectionServiceError(DynamoException):
 # Registered at import time by the pyo3 bindings via `sys.modules`, so it has
 # no filesystem layout that mypy can discover. Declaring it as a typed
 # namespace class lets `from dynamo._core import backend as _backend` resolve
-# and preserves attribute typing for the pyclasses it exposes.
+# and preserves attribute typing for the functions it exposes.
 # ---------------------------------------------------------------------------
 
 class backend:
-    class EngineMetrics:
-        """Metrics handle provided to an engine's registration hook."""
-
-        def register_prometheus_expfmt_callback(
-            self, callback: Callable[[], str]
-        ) -> None: ...
-
-        def register_prometheus_typed_callback(
-            self,
-            callback: Callable[
-                [],
-                list[
-                    tuple[
-                        str,
-                        str,
-                        str,
-                        str,
-                        list[tuple[str, list[tuple[str, str]], float, float | None]],
-                    ]
-                ],
-            ],
-        ) -> None: ...
-
-        @property
-        def auto_labels(self) -> Dict[str, str]: ...
-
     @staticmethod
     def _run_sglang_sidecar(argv: Optional[List[str]] = None) -> None:
         """Run the native SGLang sidecar with CLI-style arguments."""
         ...
-
-    @staticmethod
-    def _run_trtllm_sidecar(argv: Optional[List[str]] = None) -> None:
-        """Run the native TensorRT-LLM sidecar with CLI-style arguments."""
-        ...
-
-    @staticmethod
-    def _run_vllm_sidecar(argv: Optional[List[str]] = None) -> None:
-        """Run the native vLLM sidecar with CLI-style arguments."""
-        ...
-
-    class DisaggregationMode:
-        # Mirrors `dynamo_backend_common::DisaggregationMode`. Engines consult
-        # this on the WorkerConfig to switch their per-mode protocol behavior;
-        # the Rust Worker reads it for registration (Prefill → ModelType.Empty
-        # + WorkerType.Prefill, Decode → disable local indexer).
-        Aggregated: "backend.DisaggregationMode"
-        Prefill: "backend.DisaggregationMode"
-        Decode: "backend.DisaggregationMode"
-        Encode: "backend.DisaggregationMode"
-
-    class LlmRegistration:
-        def __init__(
-            self,
-            context_length: Optional[int] = None,
-            kv_cache_block_size: Optional[int] = None,
-            total_kv_blocks: Optional[int] = None,
-            max_num_seqs: Optional[int] = None,
-            max_num_batched_tokens: Optional[int] = None,
-            data_parallel_size: Optional[int] = None,
-            data_parallel_start_rank: Optional[int] = None,
-            bootstrap_host: Optional[str] = None,
-            bootstrap_port: Optional[int] = None,
-            enable_eagle: bool = False,
-            max_gpu_lora_count: Optional[int] = None,
-        ) -> None: ...
-        @property
-        def context_length(self) -> Optional[int]: ...
-        @property
-        def kv_cache_block_size(self) -> Optional[int]: ...
-        @property
-        def total_kv_blocks(self) -> Optional[int]: ...
-        @property
-        def max_num_seqs(self) -> Optional[int]: ...
-        @property
-        def max_num_batched_tokens(self) -> Optional[int]: ...
-        @property
-        def data_parallel_size(self) -> Optional[int]: ...
-        @property
-        def data_parallel_start_rank(self) -> Optional[int]: ...
-        @property
-        def bootstrap_host(self) -> Optional[str]: ...
-        @property
-        def bootstrap_port(self) -> Optional[int]: ...
-        @property
-        def enable_eagle(self) -> bool: ...
-        @property
-        def max_gpu_lora_count(self) -> Optional[int]: ...
-
-    class EngineConfig:
-        def __init__(
-            self,
-            model: str,
-            served_model_name: Optional[str] = None,
-            runtime_data: Optional[Dict[str, Any]] = None,
-            llm: Optional["backend.LlmRegistration"] = None,
-            model_aliases: Optional[List[str]] = None,
-        ) -> None: ...
-        @property
-        def model(self) -> str: ...
-        @property
-        def served_model_name(self) -> Optional[str]: ...
-        @property
-        def model_aliases(self) -> List[str]: ...
-        @property
-        def runtime_data(self) -> Dict[str, Any]: ...
-        @property
-        def llm(self) -> Optional["backend.LlmRegistration"]: ...
-
-    class RuntimeConfig:
-        def __init__(
-            self,
-            discovery_backend: Optional[str] = None,
-            request_plane: Optional[str] = None,
-            event_plane: Optional[str] = None,
-            *,
-            response_plane: Optional[str] = None,
-        ) -> None: ...
-
-    class WorkerConfig:
-        def __init__(
-            self,
-            namespace: str,
-            component: str = ...,
-            endpoint: str = ...,
-            model_name: str = ...,
-            served_model_name: Optional[str] = None,
-            model_input: ModelInput = ...,
-            endpoint_types: str = ...,
-            custom_jinja_template: Optional[str] = None,
-            tool_call_parser: Optional[str] = None,
-            reasoning_parser: Optional[str] = None,
-            exclude_tools_when_tool_choice_none: bool = ...,
-            enable_local_indexer: bool = ...,
-            enable_kv_routing: bool = ...,
-            metrics_labels: List[Tuple[str, str]] = ...,
-            runtime: Optional["backend.RuntimeConfig"] = None,
-            disaggregation_mode: "backend.DisaggregationMode" = ...,
-            health_check_payload: Optional[Dict[str, Any]] = None,
-            structural_tag: Optional[Dict[str, Any]] = None,
-            route_to_encoder: bool = ...,
-            media_decoder: Optional[MediaDecoder] = None,
-            media_fetcher: Optional[MediaFetcher] = None,
-            kv_state_endpoint: Optional[str] = None,
-            default_thinking_mode: Optional[str] = None,
-        ) -> None: ...
-
-    class Worker:
-        def __init__(
-            self,
-            engine: Any,
-            config: "backend.WorkerConfig",
-            event_loop: Any,
-            raw: bool = False,
-        ) -> None: ...
-        def run(self) -> Awaitable[None]: ...

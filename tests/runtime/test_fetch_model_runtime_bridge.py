@@ -33,7 +33,6 @@ CHILD = textwrap.dedent(
     f"""\
     import asyncio
     import os
-    import socket
     import sys
     from pathlib import Path
 
@@ -43,7 +42,6 @@ CHILD = textwrap.dedent(
     LOG_SENTINEL = {LOG_SENTINEL!r}
     scenario = sys.argv[1]
     expected_snapshot = Path(sys.argv[2])
-    system_port = int(sys.argv[3])
 
     async def fetch_cached_models(count=1):
         for _ in range(count):
@@ -61,57 +59,6 @@ CHILD = textwrap.dedent(
         waiter = context.async_killed_or_stopped()
         context.stop_generating()
         assert await asyncio.wait_for(waiter, timeout=1)
-
-    def create_backend_worker(engine):
-        runtime_config = core.backend.RuntimeConfig("mem", "tcp", "zmq")
-        worker_config = core.backend.WorkerConfig(
-            "runtime-bridge-test",
-            enable_kv_routing=False,
-            runtime=runtime_config,
-        )
-        return core.backend.Worker(
-            engine, worker_config, asyncio.get_running_loop()
-        )
-
-    async def exercise_backend_startup_and_cleanup():
-        class FailingEngine:
-            cleanup_count = 0
-
-            async def start(self, _worker_id):
-                # Reaching the engine proves explicit mem/tcp/zmq settings won
-                # over the deliberately conflicting environment, without infra.
-                _, writer = await asyncio.open_connection("127.0.0.1", system_port)
-                writer.close()
-                await writer.wait_closed()
-                raise RuntimeError("runtime-bridge-engine-start-failed")
-
-            async def cleanup(self):
-                self.cleanup_count += 1
-
-        engine = FailingEngine()
-        worker = create_backend_worker(engine)
-        try:
-            await asyncio.wait_for(worker.run(), timeout=5)
-        except Exception as error:
-            assert "runtime-bridge-engine-start-failed" in str(error), error
-        else:
-            raise AssertionError("engine startup unexpectedly succeeded")
-        assert engine.cleanup_count == 1, engine.cleanup_count
-
-        # shutdown() schedules cancellation; wait for observable socket release,
-        # rather than assuming cleanup completed when run() returned its error.
-        async def wait_for_listener_release():
-            while True:
-                with socket.socket() as listener:
-                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    try:
-                        listener.bind(("127.0.0.1", system_port))
-                    except OSError:
-                        await asyncio.sleep(0.01)
-                    else:
-                        return
-
-        await asyncio.wait_for(wait_for_listener_release(), timeout=5)
 
     no_loop_error = None
     if scenario == "no_loop_then_fetch":
@@ -149,10 +96,6 @@ CHILD = textwrap.dedent(
                 observer.shutdown()
             finally:
                 runtime.shutdown()
-        elif scenario == "fetch_then_backend_worker":
-            await fetch_cached_models()
-            await exercise_backend_startup_and_cleanup()
-            await fetch_cached_models()
         elif scenario == "no_loop_then_fetch":
             await fetch_cached_models()
         elif scenario == "invalid_config_then_fetch":
@@ -186,7 +129,6 @@ SCENARIOS = [
     pytest.param("fetch_first_distributed_runtime", False, id="fetch-first"),
     pytest.param("context_first", True, id="context-first"),
     pytest.param("detached_then_fetch", False, id="detached-then-fetch"),
-    pytest.param("fetch_then_backend_worker", False, id="backend-after-fetch"),
     pytest.param(
         "no_loop_then_fetch",
         False,
@@ -212,7 +154,7 @@ def _build_cached_model(cache: Path) -> Path:
     return snapshot
 
 
-def _isolated_child_env(cache: Path, scenario: str, system_port: int) -> dict[str, str]:
+def _isolated_child_env(cache: Path, scenario: str) -> dict[str, str]:
     isolated_prefixes = (
         "DYN_",
         "DYNAMO_",
@@ -251,14 +193,6 @@ def _isolated_child_env(cache: Path, scenario: str, system_port: int) -> dict[st
             "PYTHONDONTWRITEBYTECODE": "1",
         }
     )
-    if scenario == "fetch_then_backend_worker":
-        env.update(
-            DYN_DISCOVERY_BACKEND="etcd",
-            DYN_REQUEST_PLANE="nats",
-            DYN_EVENT_PLANE="nats",
-            DYN_SYSTEM_HOST="127.0.0.1",
-            DYN_SYSTEM_PORT=str(system_port),
-        )
     return env
 
 
@@ -279,15 +213,14 @@ def _parse_jsonl_logs(output: str) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize(("scenario", "expect_mismatch"), SCENARIOS)
 def test_fetch_model_runtime_bridge_orders(
-    tmp_path: Path, scenario: str, expect_mismatch: bool, dynamo_dynamic_ports
+    tmp_path: Path, scenario: str, expect_mismatch: bool
 ) -> None:
     cache = tmp_path / "hf-cache"
     cache.mkdir()
     snapshot = _build_cached_model(cache)
-    system_port = dynamo_dynamic_ports.system_ports[0]
     result = subprocess.run(
-        [sys.executable, "-c", CHILD, scenario, str(snapshot), str(system_port)],
-        env=_isolated_child_env(cache, scenario, system_port),
+        [sys.executable, "-c", CHILD, scenario, str(snapshot)],
+        env=_isolated_child_env(cache, scenario),
         capture_output=True,
         text=True,
         timeout=20,

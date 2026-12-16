@@ -415,3 +415,16 @@ class TestLabelInjectingCollector:
 
         # Verify timestamp attribute exists (may be None)
         assert sample.timestamp is None or isinstance(sample.timestamp, (float, int))
+
+
+def test_gather_with_labels_does_not_overwrite_existing_label():
+    """A label on the source metric wins over an injected label of the same name."""
+    from dynamo.common.utils.prometheus import gather_with_labels
+
+    reg = CollectorRegistry()
+    g = Gauge("kv_used_blocks", "...", labelnames=["model"], registry=reg)
+    g.labels(model="explicit").set(7)
+
+    text = gather_with_labels(reg, {"model": "auto-value"})
+    assert 'model="explicit"' in text
+    assert 'model="auto-value"' not in text

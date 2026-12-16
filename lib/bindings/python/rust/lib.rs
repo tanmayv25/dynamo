@@ -1641,8 +1641,8 @@ impl DistributedRuntime {
         // call that decides which runtime serves traffic.
         let primary = rs::Worker::ensure_process_runtime().map_err(to_pyerr)?;
         // The bridge keeping a runtime of its own is a state to accept rather than a failure to
-        // report: `backend::Worker` may have registered this same `RT`, and `dynamo.sglang`
-        // reaches `get_runtime()` before we run. Refusing here broke every sglang test.
+        // report: `dynamo.sglang` reaches `get_runtime()` before we run. Refusing here broke
+        // every sglang test.
         let bridge = adopt_bridge_runtime(primary);
         if !std::ptr::eq(bridge, primary) {
             INIT.get_or_init(|| {

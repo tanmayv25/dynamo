@@ -1172,13 +1172,12 @@ mod direct_engine_tests {
     #[test]
     fn an_unknown_direct_backend_fails_with_the_linked_engine_types() {
         assert!(resolve_direct_backend("sglang").is_ok());
-        assert!(resolve_direct_backend("policy-scheduler").is_ok());
         let Err(error) = resolve_direct_backend("toy") else {
             panic!("an engine type that is not linked must not resolve");
         };
         assert_eq!(
             error,
-            r#"--direct-backend: unknown engine type "toy"; available: policy-scheduler, sglang"#
+            r#"--direct-backend: unknown engine type "toy"; available: sglang"#
         );
     }
 
@@ -1201,17 +1200,12 @@ mod direct_engine_tests {
     #[test]
     fn a_catalog_adds_engine_types_but_cannot_take_a_shipped_name() {
         let linked = linked_engine_plugins(catalog_with("toy")).unwrap();
-        assert_eq!(
-            linked.engine_types().collect::<Vec<_>>(),
-            ["policy-scheduler", "sglang", "toy"]
-        );
+        assert_eq!(linked.engine_types().collect::<Vec<_>>(), ["sglang", "toy"]);
 
-        for shipped in ["sglang", "policy-scheduler"] {
-            let Err(err) = linked_engine_plugins(catalog_with(shipped)) else {
-                panic!("a catalog must not replace shipped engine type {shipped}");
-            };
-            assert!(err.contains("already registered"), "{err}");
-        }
+        let Err(err) = linked_engine_plugins(catalog_with("sglang")) else {
+            panic!("a catalog must not replace shipped engine type sglang");
+        };
+        assert!(err.contains("already registered"), "{err}");
     }
 
     #[test]

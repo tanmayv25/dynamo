@@ -481,9 +481,7 @@ def gather_with_labels(
     ``auto_labels`` injected at collection time. Existing labels on the
     source metrics win over auto-labels of the same name.
 
-    Lives here (as a leaf utility next to :func:`get_prometheus_expfmt`)
-    so ``dynamo.common.backend.metrics`` can import it without dragging
-    in the broader backend module.
+    Lives here as a leaf utility next to :func:`get_prometheus_expfmt`.
     """
     return get_prometheus_expfmt(
         registry,

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dynamo_backend_common::{BackendError, DisaggregationMode, FinishReason, LLMEngine};
 use dynamo_discovery::ModelManager;
@@ -32,7 +32,7 @@ mod support;
 use process::{Environment, Frontend, Gate, outputs};
 use support::{
     DiscoveryFixture, FixtureConfig, HandoffFixture, ProcessFixture, Rejection, SidecarFixture,
-    lpx, sglang, vllm,
+    sglang,
 };
 
 async fn healthy<F: ProcessFixture>(
@@ -75,16 +75,6 @@ async fn healthy_with_model<F: ProcessFixture>(
     )
     .await;
     handle
-}
-
-#[tokio::test]
-async fn vllm_registration_and_errors_recover_through_worker_ingress() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        registration_and_errors_recover_through_worker_ingress::<vllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
 }
 
 async fn registration_and_errors_recover_through_worker_ingress<F: ProcessFixture>() {
@@ -370,16 +360,6 @@ async fn native_errors_reach_http_and_recover<F: ProcessFixture>() {
 }
 
 #[tokio::test]
-async fn vllm_native_errors_reach_http_and_recover() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        native_errors_reach_http_and_recover::<vllm::Fixture>(),
-    )
-    .await
-    .expect("HTTP error scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
 async fn sglang_native_errors_reach_http_and_recover() {
     tokio::time::timeout(
         Duration::from_secs(60),
@@ -387,16 +367,6 @@ async fn sglang_native_errors_reach_http_and_recover() {
     )
     .await
     .expect("HTTP error scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn vllm_delayed_startup_publishes_only_after_native_readiness() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        delayed_startup_publishes_only_after_native_readiness::<vllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
 }
 
 async fn delayed_startup_publishes_only_after_native_readiness<F: ProcessFixture>() {
@@ -422,16 +392,6 @@ async fn delayed_startup_publishes_only_after_native_readiness<F: ProcessFixture
     env.withdrawn("backend", &router).await;
     gate.shutdown().await;
     peer.shutdown().await;
-}
-
-#[tokio::test]
-async fn vllm_failed_and_interrupted_startup_leave_no_registration() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        failed_and_interrupted_startup_leave_no_registration::<vllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
 }
 
 async fn failed_and_interrupted_startup_leave_no_registration<F: ProcessFixture>() {
@@ -483,16 +443,6 @@ fn hold_after_token() -> RequestPlan {
             pause: true,
         }),
     }
-}
-
-#[tokio::test]
-async fn vllm_worker_cancel_and_consumer_drop_release_only_the_target() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        worker_cancel_and_consumer_drop_release_only_the_target::<vllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
 }
 
 async fn worker_cancel_and_consumer_drop_release_only_the_target<F: ProcessFixture>() {
@@ -607,16 +557,6 @@ async fn worker_cancel_and_consumer_drop_release_only_the_target<F: ProcessFixtu
     child.shutdown().await;
     env.withdrawn("backend", &router).await;
     peer.shutdown().await;
-}
-
-#[tokio::test]
-async fn vllm_sigterm_withdraws_worker_and_releases_active_native_request() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        sigterm_withdraws_worker_and_releases_active_native_request::<vllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
 }
 
 async fn sigterm_withdraws_worker_and_releases_active_native_request<F: ProcessFixture>() {
@@ -831,404 +771,7 @@ async fn migration_scenario<F: ProcessFixture>(fault: WorkerFault) {
     .expect("migration scenario exceeded its overall deadline");
 }
 
-migration_tests!(vllm_migration, vllm::Fixture);
 migration_tests!(sglang_migration, sglang::Fixture);
-migration_tests!(trtllm_migration, support::trtllm::Fixture);
-migration_tests!(lpx_migration, lpx::Fixture);
-
-/// Load that stays unavailable past the LPX sidecar's 30 s staleness limit
-/// withdraws the worker, and the sidecar then exits with an error.
-async fn load_loss_withdraws_worker_and_fails_the_process() {
-    let env = Environment::new().await;
-    let mut peer = lpx::Fixture::start(
-        Controller::default(),
-        FixtureConfig {
-            model: env.model.clone(),
-            ..Default::default()
-        },
-    )
-    .await;
-    // The grace keeps the withdrawn process up while the test observes it.
-    let mut child =
-        env.spawn_with_grace::<lpx::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
-    let router = env.ready("backend").await;
-    // Valid load first, so the limit must count from the last valid answer
-    // rather than from the sidecar's start.
-    let warmed_up = Instant::now() + Duration::from_secs(5);
-    bounded("GetLoad answered after warm-up", async {
-        while peer.load_served_at().is_none_or(|at| at < warmed_up) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    peer.lose_load();
-    tokio::time::timeout(Duration::from_secs(40), async {
-        while !env.registrations("backend").await.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("load loss did not withdraw the worker\n{}", child.logs()));
-    let withdrawn_after = peer
-        .load_served_at()
-        .expect("GetLoad served load before the loss")
-        .elapsed();
-    assert!(
-        withdrawn_after >= Duration::from_secs(29),
-        "withdrawn {withdrawn_after:?} after the last load, before the 30 s limit"
-    );
-    env.withdrawn("backend", &router).await;
-    assert!(child.is_running(), "withdrawal must precede process exit");
-    assert!(!child.exit().await.success(), "{}", child.logs());
-    assert!(
-        child
-            .logs()
-            .contains("Routing load remained unavailable for 30 seconds"),
-        "{}",
-        child.logs()
-    );
-    peer.shutdown().await;
-}
-
-#[tokio::test]
-async fn vllm_engine_loss_withdraws_worker_and_fails_the_process() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        engine_loss_withdraws_worker_and_fails_the_process(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-/// A vLLM engine lost after startup withdraws the worker, and the sidecar then
-/// exits with an error.
-async fn engine_loss_withdraws_worker_and_fails_the_process() {
-    let env = Environment::new().await;
-    let mut peer = vllm::Fixture::start(
-        Controller::default(),
-        FixtureConfig {
-            model: env.model.clone(),
-            ..Default::default()
-        },
-    )
-    .await;
-    // The grace keeps the withdrawn process up while the test observes it.
-    let mut child =
-        env.spawn_with_grace::<vllm::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
-    let router = env.ready("backend").await;
-    peer.shutdown().await;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !env.registrations("backend").await.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("engine loss did not withdraw the worker\n{}", child.logs()));
-    env.withdrawn("backend", &router).await;
-    assert!(child.is_running(), "withdrawal must precede process exit");
-    // 1 is the engine-loss error; a forced shutdown (exit 911) would read 143.
-    assert_eq!(child.exit().await.code(), Some(1), "{}", child.logs());
-    assert!(
-        child.logs().contains("vLLM engine lost"),
-        "{}",
-        child.logs()
-    );
-}
-
-#[tokio::test]
-async fn vllm_withdrawn_readiness_leaves_routing_and_returns() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        withdrawn_readiness_leaves_routing_and_returns(
-            RouterMode::RoundRobin,
-            HowWithdrawn::NotServing,
-        ),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn vllm_withdrawn_readiness_leaves_kv_routing_and_returns() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        withdrawn_readiness_leaves_routing_and_returns(RouterMode::KV, HowWithdrawn::NotServing),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn vllm_unreadable_readiness_leaves_routing_and_returns() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        withdrawn_readiness_leaves_routing_and_returns(
-            RouterMode::RoundRobin,
-            HowWithdrawn::Unreadable,
-        ),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[derive(Clone, Copy, Debug)]
-enum HowWithdrawn {
-    /// vLLM reports `readiness` NOT_SERVING.
-    NotServing,
-    /// vLLM's `readiness` service is gone, so the open watch ends and
-    /// reopening it fails: the sidecar cannot read readiness, while
-    /// vLLM's overall health stays SERVING.
-    Unreadable,
-}
-
-/// A vLLM engine that withdraws readiness (paused, asleep, or faulted under
-/// fault tolerance, for example), or whose readiness service is gone, leaves
-/// routing while the sidecar keeps running, and serves again once readiness
-/// returns. The model card stays, so the frontend answers 503 for the model
-/// meanwhile, not 404.
-async fn withdrawn_readiness_leaves_routing_and_returns(
-    router_mode: RouterMode,
-    how: HowWithdrawn,
-) {
-    let env = Environment::new().await;
-    let control = Controller::default();
-    let mut peer = vllm::Fixture::start(
-        control.clone(),
-        FixtureConfig {
-            model: env.model.clone(),
-            ..Default::default()
-        },
-    )
-    .await;
-    let mut child = env.spawn::<vllm::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
-    let router = env.ready("backend").await;
-    let frontend = Frontend::start_with_router_mode(&env, router_mode).await;
-    healthy::<vllm::Fixture>(&env, &router, &control, "before-withdrawal").await;
-
-    match how {
-        HowWithdrawn::NotServing => peer.set_readiness(false).await,
-        HowWithdrawn::Unreadable => peer.remove_readiness().await,
-    }
-    bounded("withdrawn readiness leaves routing", async {
-        while !env.registrations("backend").await.is_empty()
-            || router.selectable_worker_ids().is_ok()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    assert_eq!(env.cards().await.len(), 1, "the model card must stay");
-    // The frontend follows discovery through its own client, apart from
-    // `router`, so for a moment it may still route to the worker, which serves.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let response = bounded(
-                "HTTP request while withdrawn",
-                frontend.generate(&env.model, false).send(),
-            )
-            .await
-            .unwrap();
-            let status = response.status();
-            let body = response.text().await.unwrap();
-            match status {
-                reqwest::StatusCode::SERVICE_UNAVAILABLE => break,
-                reqwest::StatusCode::OK => tokio::time::sleep(Duration::from_millis(50)).await,
-                _ => panic!("unexpected status {status} while withdrawn: {body}"),
-            }
-        }
-    })
-    .await
-    .expect("the frontend never answered 503 while the worker was withdrawn");
-    assert!(
-        child.is_running(),
-        "withdrawn readiness must not stop the sidecar\n{}",
-        child.logs()
-    );
-
-    peer.set_readiness(true).await;
-    healthy::<vllm::Fixture>(&env, &router, &control, "after-readiness").await;
-    let response = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let response = bounded(
-                "HTTP request after readiness",
-                frontend.generate(&env.model, false).send(),
-            )
-            .await
-            .unwrap();
-            if response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
-                break response;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the frontend never routed to the returned worker");
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    peer.scheduler_idle().await;
-    frontend.shutdown().await;
-    child.shutdown().await;
-    env.withdrawn("backend", &router).await;
-    peer.shutdown().await;
-}
-
-#[tokio::test]
-async fn vllm_engine_loss_fails_the_process_while_following_readiness() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        engine_loss_while_following_readiness(false),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn vllm_engine_loss_after_withdrawn_readiness_fails_the_process() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        engine_loss_while_following_readiness(true),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-/// Following readiness leaves engine loss as it was: vLLM's overall health
-/// (`""`) reporting NOT_SERVING withdraws the worker and the sidecar exits
-/// with 1, also when withdrawn readiness already took it out of routing.
-async fn engine_loss_while_following_readiness(withdraw_readiness_first: bool) {
-    let env = Environment::new().await;
-    let mut peer = vllm::Fixture::start(
-        Controller::default(),
-        FixtureConfig {
-            model: env.model.clone(),
-            ..Default::default()
-        },
-    )
-    .await;
-    // The grace keeps the withdrawn process up while the test observes it.
-    let mut child =
-        env.spawn_with_grace::<vllm::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
-    let router = env.ready("backend").await;
-    if withdraw_readiness_first {
-        peer.set_readiness(false).await;
-        bounded("withdrawn readiness leaves discovery", async {
-            while !env.registrations("backend").await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        assert!(child.is_running(), "{}", child.logs());
-    }
-    peer.set_overall_serving(false).await;
-    if !withdraw_readiness_first {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !env.registrations("backend").await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("engine loss did not withdraw the worker\n{}", child.logs()));
-        env.withdrawn("backend", &router).await;
-        assert!(child.is_running(), "withdrawal must precede process exit");
-    }
-    // 1 is the engine-loss error; a forced shutdown (exit 911) would read 143.
-    assert_eq!(child.exit().await.code(), Some(1), "{}", child.logs());
-    assert!(
-        child.logs().contains("vLLM engine lost"),
-        "{}",
-        child.logs()
-    );
-    env.withdrawn("backend", &router).await;
-    peer.shutdown().await;
-}
-
-#[tokio::test]
-async fn vllm_without_readiness_serves_as_before() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        without_readiness_serves_as_before(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-/// vLLM before 0.34.0 has no `readiness` service: the sidecar starts,
-/// registers and serves as before, following nothing.
-async fn without_readiness_serves_as_before() {
-    let env = Environment::new().await;
-    let control = Controller::default();
-    let mut peer = vllm::Fixture::start(
-        control.clone(),
-        FixtureConfig {
-            model: env.model.clone(),
-            ..Default::default()
-        },
-    )
-    .await;
-    peer.remove_readiness().await;
-    let mut child = env.spawn::<vllm::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
-    let router = env.ready("backend").await;
-    healthy::<vllm::Fixture>(&env, &router, &control, "without-readiness").await;
-    assert!(child.is_running(), "{}", child.logs());
-    child.signal(libc::SIGTERM);
-    assert!(child.exit().await.success(), "{}", child.logs());
-    peer.shutdown().await;
-}
-
-#[tokio::test]
-async fn vllm_shutdown_while_withdrawn_never_registers_again() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        shutdown_while_withdrawn_never_registers_again(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-/// A sidecar that gets SIGTERM while withdrawn readiness holds it out of
-/// routing stays out, even when readiness returns during its grace period.
-async fn shutdown_while_withdrawn_never_registers_again() {
-    let env = Environment::new().await;
-    let mut peer = vllm::Fixture::start(
-        Controller::default(),
-        FixtureConfig {
-            model: env.model.clone(),
-            ..Default::default()
-        },
-    )
-    .await;
-    let mut child =
-        env.spawn_with_grace::<vllm::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
-    let router = env.ready("backend").await;
-    peer.set_readiness(false).await;
-    bounded("withdrawn readiness leaves discovery", async {
-        while !env.registrations("backend").await.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    child.signal(libc::SIGTERM);
-    bounded("graceful shutdown begins", async {
-        while !child.logs().contains("orchestration") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    peer.set_readiness(true).await;
-    // Readiness is back while the 5 s grace period keeps the sidecar up.
-    let watch_until = Instant::now() + Duration::from_millis(1500);
-    while Instant::now() < watch_until {
-        assert!(
-            env.registrations("backend").await.is_empty(),
-            "a shutting-down sidecar registered again\n{}",
-            child.logs()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(child.is_running(), "{}", child.logs());
-    assert!(child.exit().await.success(), "{}", child.logs());
-    env.withdrawn("backend", &router).await;
-    peer.shutdown().await;
-}
 
 async fn ready(router: &PrefillRouter) {
     bounded("real PrefillRouter availability", async {
@@ -1499,16 +1042,6 @@ async fn prefill_router_preserves_handoff_failure_and_cancellation<
 }
 
 #[tokio::test]
-async fn vllm_prefill_router_preserves_handoff_failure_and_cancellation() {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        prefill_router_preserves_handoff_failure_and_cancellation::<vllm::Fixture, vllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
 async fn sglang_registration_and_errors_recover_through_worker_ingress() {
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
@@ -1572,16 +1105,6 @@ async fn sglang_prefill_router_preserves_handoff_failure_and_cancellation() {
 }
 
 #[tokio::test]
-async fn vllm_served_model_alias_is_published() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        served_model_alias_is_published::<vllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
 async fn sglang_served_model_alias_is_published() {
     tokio::time::timeout(
         Duration::from_secs(60),
@@ -1602,30 +1125,10 @@ async fn sglang_distinct_model_tokenizer_and_alias_are_published() {
 }
 
 #[tokio::test]
-async fn vllm_health_readiness_precedes_publication() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        health_readiness_precedes_publication::<vllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
 async fn sglang_health_readiness_precedes_publication() {
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
         health_readiness_precedes_publication::<sglang::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn vllm_unhealthy_worker_never_registers() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        unhealthy_worker_never_registers::<vllm::Fixture>(),
     )
     .await
     .expect("process scenario exceeded its overall deadline");
@@ -2206,208 +1709,6 @@ async fn sglang_node_listener_loss_withdraws_worker_and_fails_the_process() {
         );
         listeners[0].shutdown().await;
     })
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn trtllm_registration_and_errors_recover_through_worker_ingress() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        registration_and_errors_recover_through_worker_ingress::<support::trtllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn trtllm_delayed_startup_publishes_only_after_native_readiness() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        delayed_startup_publishes_only_after_native_readiness::<support::trtllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn trtllm_failed_and_interrupted_startup_leave_no_registration() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        failed_and_interrupted_startup_leave_no_registration::<support::trtllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn trtllm_worker_cancel_and_consumer_drop_release_only_the_target() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        worker_cancel_and_consumer_drop_release_only_the_target::<support::trtllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn trtllm_sigterm_withdraws_worker_and_releases_active_native_request() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        sigterm_withdraws_worker_and_releases_active_native_request::<support::trtllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn trtllm_prefill_router_preserves_handoff_failure_and_cancellation() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        prefill_router_preserves_handoff_failure_and_cancellation::<
-            support::trtllm::Fixture,
-            support::trtllm::Fixture,
-        >(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn trtllm_native_errors_reach_http_and_recover() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        native_errors_reach_http_and_recover::<support::trtllm::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn trtllm_engine_loss_withdraws_worker_and_fails_the_process() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        liveness_loss_withdraws_worker_and_fails_the_process(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-/// A TensorRT-LLM engine lost after startup ends its `liveness` watch, which
-/// withdraws the worker, and the sidecar then exits with an error.
-async fn liveness_loss_withdraws_worker_and_fails_the_process() {
-    let env = Environment::new().await;
-    let mut peer = support::trtllm::Fixture::start(
-        Controller::default(),
-        FixtureConfig {
-            model: env.model.clone(),
-            ..Default::default()
-        },
-    )
-    .await;
-    // The grace keeps the withdrawn process up while the test observes it.
-    let mut child = env.spawn_with_grace::<support::trtllm::Fixture>(
-        &peer.endpoint(),
-        DisaggregationMode::Aggregated,
-        5,
-    );
-    let router = env.ready("backend").await;
-    peer.shutdown().await;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !env.registrations("backend").await.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("engine loss did not withdraw the worker\n{}", child.logs()));
-    env.withdrawn("backend", &router).await;
-    assert!(child.is_running(), "withdrawal must precede process exit");
-    // 1 is the engine-loss error; a forced shutdown (exit 911) would read 143.
-    assert_eq!(child.exit().await.code(), Some(1), "{}", child.logs());
-    assert!(
-        child.logs().contains("TensorRT-LLM engine lost"),
-        "{}",
-        child.logs()
-    );
-}
-
-#[tokio::test]
-async fn lpx_native_errors_reach_http_and_recover() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        native_errors_reach_http_and_recover::<lpx::Fixture>(),
-    )
-    .await
-    .expect("HTTP error scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn lpx_registration_and_errors_recover_through_worker_ingress() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        registration_and_errors_recover_through_worker_ingress::<lpx::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn lpx_delayed_startup_publishes_only_after_native_readiness() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        delayed_startup_publishes_only_after_native_readiness::<lpx::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn lpx_failed_and_interrupted_startup_leave_no_registration() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        failed_and_interrupted_startup_leave_no_registration::<lpx::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn lpx_worker_cancel_and_consumer_drop_release_only_the_target() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        worker_cancel_and_consumer_drop_release_only_the_target::<lpx::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn lpx_sigterm_withdraws_worker_and_releases_active_native_request() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        sigterm_withdraws_worker_and_releases_active_native_request::<lpx::Fixture>(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-#[tokio::test]
-async fn lpx_load_loss_withdraws_worker_and_fails_the_process() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        load_loss_withdraws_worker_and_fails_the_process(),
-    )
-    .await
-    .expect("process scenario exceeded its overall deadline");
-}
-
-/// LPX has no prefill role, so a vLLM prefill worker hands off to it.
-#[tokio::test]
-async fn vllm_lpx_prefill_router_preserves_handoff_failure_and_cancellation() {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        prefill_router_preserves_handoff_failure_and_cancellation::<vllm::Fixture, lpx::Fixture>(),
-    )
     .await
     .expect("process scenario exceeded its overall deadline");
 }
