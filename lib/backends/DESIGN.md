@@ -1,17 +1,18 @@
 # Custom engines in Dynamo: the engine connection interface
 
-This document describes how Dynamo integrates an inference engine: the interface between Dynamo and
-an engine, the units on each side, the two hosts of the interface, and the three integration points
-for an engine author.
+This document describes how Dynamo integrates an inference engine: the connection interface inside
+Dynamo, its units, its two hosts, and the three integration points for an engine author.
 
 ## 1. Goals
 
 Dynamo serves an engine that it does not know, with each Dynamo function that the engine can
-support. One interface carries each kind of engine, each host and each payload. A host can serve
-only a part of it: [section 6.6](#66-functions-for-each-host) has the list.
+support. Inside Dynamo, one interface carries each kind of engine, each host and each payload: the
+connection interface. An engine author works with one of three integration points, and each point
+ends at that interface ([section 2.1](#21-one-interface-and-three-integration-points)). A host can
+serve only a part of the interface: [section 6.6](#66-functions-for-each-host) has the list.
 
-- **One interface.** One contract between Dynamo and an engine. It is the same for each kind of
-  engine and for each host.
+- **One interface inside Dynamo.** The connection interface is the only contract between the Dynamo
+  code and an engine. It is the same for each kind of engine and for each host.
 - **All functions.** A custom engine gets each Dynamo function that its capabilities and its host
   permit: KV-aware routing, the prefill and decode split, migration, cancellation, load and health.
 - **Three kinds of engine.** An engine with no serving layer, an engine with an OpenAI-compatible
@@ -26,8 +27,9 @@ only a part of it: [section 6.6](#66-functions-for-each-host) has the list.
   out, and many in and many out, for each payload. No payload fixes the shape. The routes of the
   frontend and the wire of an engine set which shapes are served ([section
   7](#7-streams-many-in-many-out)).
-- **More than one interface for one replica.** One engine can serve a token API and its own routes.
-- **Integration points with a version.** Each integration point is documented and has a version.
+- **More than one API for one replica.** One engine can serve a token API and its own routes.
+- **Three integration points, each with a version.** Each kind of engine has one integration point.
+  Each point is documented and has a version.
 - **Conformance.** Each integration point has a conformance suite. The author of an engine can show,
   with no Dynamo deployment, that the engine meets the contract.
 
@@ -55,6 +57,27 @@ Out of scope:
 | Conformance | Each integration point has a test suite. An engine passes the core profile, and one profile for each capability that it declares. |
 | Two hosts | The frontend in direct mode, or a sidecar process beside the engine. The plugin is the same. |
 
+### 2.1 One interface and three integration points
+
+The design has one interface and three integration points. They are on two levels.
+
+| Name | How many | What it is | Who works with it |
+|---|---|---|---|
+| Connection interface | One | The contract inside Dynamo: `connect`, the connection, the entries, `call` and the host loop. Each plugin implements it, and each host calls it. | The author of a plugin crate |
+| Integration point | Three, one for each kind of engine | The way to bring an engine to Dynamo: the OpenEngine backend SDK, the engines file, or a plugin crate. | The author of an engine, or the operator of a server |
+
+A plugin joins the two levels. For an SDK engine and for an OpenAI-compatible server, the plugin is
+a part of Dynamo: `openengine` and `openai`. The author works with the integration point only, and
+does not see the connection interface. For a native server, the author writes the plugin. So the
+integration point of a native server is the connection interface itself.
+
+The document uses these words:
+
+- **Interface**, with no other word, is the connection interface.
+- **Integration point** is what the author of an engine works with.
+- **API** is what one service or package gives to its user: the routes of the frontend, the protocol
+  of an engine, the backend class of the SDK. An API is not a contract of the Dynamo code.
+
 ## 3. High-level architecture
 
 The request path has three parts: the client, the Dynamo frontend and the engine service. No sidecar
@@ -76,7 +99,7 @@ This is the direct host. A sidecar uses the same plugin on the sidecar host: see
 
 ### 3.1 Units and owners
 
-| Unit | Owner | Interface | Job |
+| Unit | Owner | Works with | Job |
 |---|---|---|---|
 | HTTP service | Dynamo | The routes of the client | It finds the model of each request, with the model rule of the operation, and the entries that can serve it. |
 | Token pipeline | Dynamo | The `tokens` payload | Chat template, tokenizer, parsers. It makes the token request and the text of the reply. |
@@ -165,9 +188,9 @@ Session affinity:
 - **No silent move.** A bound session is not passed over, and it does not move to a different
   replica without an error.
 
-## 4. The units and their interfaces
+## 4. The connection interface
 
-The interface has three units: the plugin, the connection and the entry. Each entry has one serving
+The connection interface has three units: the plugin, the connection and the entry. Each entry has one serving
 object.
 
 ![The units of the interface. The host calls connect of the plugin. The plugin returns a connection with the methods entries, lost and close. Each entry has a description, a readiness signal, optional parts, and one serving object with one method, call. The payload is tokens, frames or JSON.](design/units.svg)
@@ -225,9 +248,9 @@ enum EntryServing {
 }
 ```
 
-### 4.1 Rules of each interface
+### 4.1 Rules of each part
 
-| Interface | Called by | Rules |
+| Part | Called by | Rules |
 |---|---|---|
 | `connect(target)` | The host, each time it has no connection | It returns a whole connection or an error. An error is normal while the engine starts. An error with the class invalid argument is a configuration error. It ends at the time limit of the target at the latest. The plugin object lives as long as the host. |
 | `entries()` | The host, after `connect` | The list is for the life of the connection. It can be empty, for a follower node. Two entries of one connection have different endpoint names. |
@@ -467,7 +490,7 @@ place where an operator sees that a function is off.
 ## 6. Three integration points
 
 An engine is one of three kinds: an SDK engine, an OpenAI-compatible server, or a native server.
-Each kind has one integration point. Each point ends at the same interface in Dynamo: a connection
+Each kind has one integration point. Each point ends at the connection interface: a connection
 with a list of entries. Each point has a conformance suite ([section 9](#9-conformance)).
 The direct host reads its engines, of each kind, from the engines file
 ([section 6.7](#67-the-engines-file)).
@@ -476,7 +499,7 @@ The direct host reads its engines, of each kind, from the engines file
 |---|---|---|---|---|---|---|
 | SDK engine | No service | The OpenEngine backend SDK | One backend class. No Dynamo code | `openengine` | Tokens. Frames for the operations that it declares | The OpenEngine schema revision |
 | OpenAI-compatible server | An OpenAI-compatible service | The engines file | Configuration. No code | `openai` | Frames. Chat and completions stay typed at the frontend | The `version` field of the engines file |
-| Native server | A native service | The plugin interface | A plugin crate in the Dynamo repository | Its own, for example `vllm`, `sglang`, `triton` | Tokens, frames or JSON | The Dynamo release |
+| Native server | A native service | The connection interface | A plugin crate in the Dynamo repository | Its own, for example `vllm`, `sglang`, `triton` | Tokens, frames or JSON | The Dynamo release |
 
 ### 6.1 SDK engine: an engine with no service
 
@@ -676,7 +699,7 @@ functions of a host are in [section 6.6](#66-functions-for-each-host).
 | OpenEngine backend SDK: the wire | `schema_revision` and `minimum_client_revision` of OpenEngine | The plugin refuses an engine whose minimum is above the revision of the plugin. The message names the two revisions. |
 | OpenEngine backend SDK: the class API | The version of the SDK package | It is separate from the revision of the wire. A new SDK release can keep the wire revision. |
 | Engines file | The `version` field of the file | The frontend refuses a file with a version that it does not know. |
-| Plugin interface | The Dynamo release | A plugin crate is in the Dynamo repository and is built with its host. Plugins are not linked at run time. |
+| Connection interface | The Dynamo release | A plugin crate is in the Dynamo repository and is built with its host. Plugins are not linked at run time. |
 
 ### 6.6 Functions for each host
 
@@ -1213,7 +1236,7 @@ trait EngineFixture {
 
 ### 9.2 The core profile
 
-The three points end at one interface. So the three suites test the same rules, each on its own
+The three points end at the connection interface. So the three suites test the same rules, each on its own
 wire. The table gives the core profile. Each subject must pass it.
 
 | Rule | SDK engine suite | Server suite | Plugin suite |
