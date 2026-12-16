@@ -1,20 +1,23 @@
-# Custom engines in Dynamo: the engine connection interface
+# Engine integration in Dynamo: the connection interface
 
 This document describes how Dynamo integrates an inference engine: the connection interface inside
 Dynamo, its units, its two hosts, and the three integration points for an engine author.
 
 ## 1. Goals
 
-Dynamo serves an engine that it does not know, with each Dynamo function that the engine can
-support. Inside Dynamo, one interface carries each kind of engine, each host and each payload: the
-connection interface. An engine author works with one of three integration points, and each point
-ends at that interface ([section 2.1](#21-one-interface-and-three-integration-points)). A host can
-serve only a part of the interface: [section 6.6](#66-functions-for-each-host) has the list.
+This is the design of engine support in Dynamo. It is for each engine that runs as a service of its
+own: the engines that Dynamo ships, and a custom engine. Dynamo serves an engine that it does not
+know, with each Dynamo function that the engine can support. Inside Dynamo, one interface carries
+each kind of engine, each host and each payload: the connection interface. An engine author works
+with one of three integration points, and each point ends at that interface ([section
+2.1](#21-one-interface-and-three-integration-points)). A host can serve only a part of the
+interface: [section 6.6](#66-functions-for-each-host) has the list.
 
 - **One interface inside Dynamo.** The connection interface is the only contract between the Dynamo
   code and an engine. It is the same for each kind of engine and for each host.
-- **All functions.** A custom engine gets each Dynamo function that its capabilities and its host
-  permit: KV-aware routing, the prefill and decode split, migration, cancellation, load and health.
+- **All functions.** An engine, shipped or custom, gets each Dynamo function that its capabilities
+  and its host permit: KV-aware routing, the prefill and decode split, migration, cancellation, load
+  and health.
 - **Three kinds of engine.** An engine with no serving layer, an engine with an OpenAI-compatible
   serving layer, and an engine with a native serving layer. An engine can support only a part of the
   capabilities.
@@ -107,7 +110,7 @@ This is the direct host. A sidecar uses the same plugin on the sidecar host: see
 | Relay | Dynamo | The `frames` payload | It makes the call head and forwards the frames. It does not read a body, and it does not select a replica. |
 | Router | Dynamo | Each payload | It selects the replica for each call and passes over a replica after a failed call. Tokens: KV-aware routing, the prefill and decode split, migration. Frames: the fewest calls in flight, and session affinity. JSON: the router mode of the frontend. |
 | Host loop | Dynamo | `connect`, `entries`, `lost`, `close` | It connects, registers, holds, withdraws and connects again. The contract is the same on the two hosts. |
-| Plugin | Dynamo repository, one for each engine protocol | `connect` | It speaks the protocol of the engine. It has no reconnect code. |
+| Plugin | The Dynamo repository, or a custom image through the catalog slot. One for each engine protocol | `connect` | It speaks the protocol of the engine. It has no reconnect code. |
 | Connection | The plugin | `entries`, `lost`, `close` | One life of one connection to one engine. |
 | Entry | The plugin | Description, serving, readiness, optional parts | One model on one payload, with its own model card. |
 | OpenEngine backend SDK | The OpenEngine repository | OpenEngine | The server of an engine with no service. It runs in the process of the engine. |
@@ -499,7 +502,7 @@ The direct host reads its engines, of each kind, from the engines file
 |---|---|---|---|---|---|---|
 | SDK engine | No service | The OpenEngine backend SDK | One backend class. No Dynamo code | `openengine` | Tokens. Frames for the operations that it declares | The OpenEngine schema revision |
 | OpenAI-compatible server | An OpenAI-compatible service | The engines file | Configuration. No code | `openai` | Frames. Chat and completions stay typed at the frontend | The `version` field of the engines file |
-| Native server | A native service | The connection interface | A plugin crate in the Dynamo repository | Its own, for example `vllm`, `sglang`, `triton` | Tokens, frames or JSON | The Dynamo release |
+| Native server | A native service | The connection interface | A plugin crate. It is in the Dynamo repository, or a custom image adds it through the catalog slot | Its own, for example `vllm`, `sglang`, `triton` | Tokens, frames or JSON | The Dynamo release |
 
 ### 6.1 SDK engine: an engine with no service
 
@@ -514,6 +517,8 @@ The SDK serves the OpenEngine contract from the process of the engine.
   to the client. The frames go to the handler through one OpenEngine stream
   ([section 8.1](#81-the-frames-exchange)).
 - Dynamo has one plugin for all such engines, `openengine`. The author writes no Dynamo code.
+- The `openengine` plugin supports the two hosts. The sidecar host does not serve an entry with the
+  frames payload, so the own operations of an SDK engine need the direct host.
 - The entry has the tokens payload. So the engine gets each Dynamo function that it has the
   capability for.
 
@@ -613,8 +618,14 @@ groups:
 ### 6.3 Native server
 
 The engine has a server with its own protocol. vLLM and SGLang have a gRPC token server with KV
-events over ZMQ. The server does not change. A plugin crate in the Dynamo repository speaks its
-protocol.
+events over ZMQ. The server does not change. A plugin crate speaks its protocol.
+
+A plugin is linked at build time. The plugin of an engine that Dynamo ships is a crate in the Dynamo
+repository. A private plugin is a crate outside it: a custom image replaces the catalog crate
+(`dynamo-engine-catalog`) with a crate that registers the plugin, and builds it with the same Dynamo
+checkout. Dynamo does not load a plugin at run time: the connection interface is Rust traits with
+async methods and types of the runtime, and Rust has no stable ABI. So a plugin and its host come
+from one build.
 
 - The plugin implements `connect` and the conversion in `call`.
 - With the tokens payload the engine gets each function of [section
@@ -660,12 +671,12 @@ impl Serving<Tokens> for NativeTokens {
 }
 ```
 
-![A native server. An engine with a native service keeps its protocol. A plugin crate in the Dynamo repository speaks that protocol. It returns a token entry, the addresses of the KV events, and the state from the health service of the engine.](design/native-server.svg)
+![A native server. An engine with a native service keeps its protocol. A plugin crate speaks that protocol. It returns a token entry, the addresses of the KV events, and the state from the health service of the engine.](design/native-server.svg)
 
 *Figure 6. A native server. The example is a gRPC token server with KV events over ZMQ, as vLLM and SGLang have.*
 
 1. **The server keeps its protocol.** The engine has a native server with its own token protocol. It does not change. No sidecar is in the request path.
-2. **A plugin crate.** A plugin crate in the Dynamo repository speaks that protocol. It implements connect and the conversion in call. It is linked into the frontend.
+2. **A plugin crate.** A plugin crate speaks that protocol. It implements connect and the conversion in call. It is linked into the frontend at build time.
 3. **connect.** connect reads what the server reports. A fact that the server does not report comes from the settings of its group in the engines file. An example is the role of a vLLM engine.
 4. **A request.** The entry has the tokens payload. So Dynamo keeps the API, the chat template and the tokenizer. The plugin sends token IDs in the native form.
 5. **KV events.** The entry lists the ZMQ addresses of the KV events. The router subscribes to them. So this engine gets KV-aware routing.
@@ -699,7 +710,7 @@ functions of a host are in [section 6.6](#66-functions-for-each-host).
 | OpenEngine backend SDK: the wire | `schema_revision` and `minimum_client_revision` of OpenEngine | The plugin refuses an engine whose minimum is above the revision of the plugin. The message names the two revisions. |
 | OpenEngine backend SDK: the class API | The version of the SDK package | It is separate from the revision of the wire. A new SDK release can keep the wire revision. |
 | Engines file | The `version` field of the file | The frontend refuses a file with a version that it does not know. |
-| Connection interface | The Dynamo release | A plugin crate is in the Dynamo repository and is built with its host. Plugins are not linked at run time. |
+| Connection interface | The Dynamo release | A plugin crate is built with its host: a crate of the Dynamo repository, or a crate that a custom image adds through the catalog slot. Dynamo does not load a plugin at run time. |
 
 ### 6.6 Functions for each host
 
@@ -1418,6 +1429,8 @@ and it is the same on the two hosts.
 ## 11. Limits
 
 - An entry with the frames payload is served by the direct host only.
+- A plugin is linked at build time. A plugin outside the Dynamo repository needs a custom image
+  that replaces the catalog crate.
 - A token call with many items in does not migrate. An SDK engine serves such a call only if it
   serves `GenerateStream`.
 - An OpenAI-compatible server keeps its tokenizer. So KV-aware routing, the prefill and decode split

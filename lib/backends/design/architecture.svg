@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 616" width="1000" height="616" class="ce" role="img" aria-labelledby="a1-title a1-desc">
-<title id="a1-title">Custom engines: high-level architecture</title>
+<title id="a1-title">Engine integration: high-level architecture</title>
 <desc id="a1-desc">High-level architecture. The Dynamo frontend holds the HTTP service, the token pipeline, the relay, the router and the host loop. Each request goes through the router: a token request after the token pipeline, a frame request after the relay. A plugin gives one connection for each engine. The connection lists entries with a tokens payload or a frames payload. The engine is a separate service.</desc>
 <style>.ce{--bg:#ffffff;--frame:#d9dfd2;--panel:#ffffff;--ink:#1b2016;--muted:#586151;--line:#c6cdbd;--accent:#76B900;--edge:#7b8573;--zone:#eef3fa;--zone-line:#9bb3d1;--zone-ink:#3f5f86;--zone2:#f3f9e6;--zone3:#f7f4ee;--zone3-line:#c2b79f;}
 @media (prefers-color-scheme: dark){.ce{--bg:#14180f;--frame:#30372a;--panel:#1c2116;--ink:#e9eee1;--muted:#a4ad99;--line:#3c4434;--accent:#86cf00;--edge:#8b9581;--zone:#151d28;--zone-line:#43607f;--zone-ink:#a3c0e4;--zone2:#1b2610;--zone3:#211f19;--zone3-line:#5e5744;}}
