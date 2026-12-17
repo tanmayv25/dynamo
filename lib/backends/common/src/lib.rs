@@ -22,6 +22,7 @@
 mod adapter;
 pub mod admission_gate;
 pub mod args;
+pub mod connection;
 pub mod direct;
 pub mod disagg;
 pub mod engine;

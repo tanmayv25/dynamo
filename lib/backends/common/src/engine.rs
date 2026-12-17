@@ -21,6 +21,7 @@ use tokio::sync::watch;
 
 use crate::error::DynamoError;
 
+pub use crate::connection::{ComponentSnapshot, HEALTH_CHECK_KEY, KvEventSource, OnPublisherReady};
 pub use crate::first_token::FirstTokenNotifier;
 pub use crate::kv_publisher::KvEventPublisher;
 pub use dynamo_frontend_protocols::worker::llm_backend::{
@@ -567,47 +568,6 @@ pub trait RawEngine: Send + Sync + 'static {
     }
 }
 
-/// Marker key stamped on canary payloads. Handlers may inspect it to branch
-/// probe-specific behavior (e.g. skip a synthetic first-yield that would
-/// mask a hung engine rank). Re-exported to Python via
-/// `lib/bindings/python/src/dynamo/health_check.py`.
-pub const HEALTH_CHECK_KEY: &str = "_HEALTH_CHECK";
-
-/// Invoked once with a freshly-built publisher; engine drives `publish`
-/// from its own thread thereafter.
-pub type OnPublisherReady =
-    Box<dyn FnOnce(Arc<KvEventPublisher>) -> Result<(), DynamoError> + Send + 'static>;
-
-/// KV event source descriptor. Two flavors: subscribe to an engine-provided
-/// ZMQ PUB, or hand a publisher to the engine and let it drive `publish`
-/// from its own thread (for engines whose event API blocks the caller).
-pub enum KvEventSource {
-    Zmq {
-        endpoint: String,
-        topic: String,
-        dp_rank: u32,
-        /// Model image-placeholder token used to normalize multimodal events.
-        image_token_id: Option<u32>,
-        /// Opt-in idle heartbeat deadline; absent preserves legacy publishers.
-        heartbeat_timeout: Option<std::time::Duration>,
-        /// Skip store refcounting; see [`crate::kv_publisher::KvEventSourceConfig::Zmq`].
-        idempotent_stores: bool,
-    },
-    Push {
-        on_ready: OnPublisherReady,
-        dp_rank: u32,
-    },
-}
-
-impl KvEventSource {
-    /// Data-parallel rank this source publishes for.
-    pub fn dp_rank(&self) -> u32 {
-        match self {
-            KvEventSource::Zmq { dp_rank, .. } | KvEventSource::Push { dp_rank, .. } => *dp_rank,
-        }
-    }
-}
-
 /// Worker-level metrics snapshot consumed by the KV router.
 ///
 /// `kv_used_blocks` is the primary load signal the router scores against.
@@ -617,33 +577,6 @@ impl KvEventSource {
 pub struct Metrics {
     /// Number of KV blocks currently occupied across all in-flight requests.
     pub kv_used_blocks: Option<u64>,
-}
-
-/// Rich per-rank snapshot driving both the router-input signal and the
-/// per-rank `dynamo_component_*` gauges.
-///
-/// Engines call
-/// [`SnapshotPublisher::publish`](crate::snapshot_publisher::SnapshotPublisher::publish)
-/// with a fresh `ComponentSnapshot` from their stat-logger thread —
-/// event-driven, no polling. The publisher atomically updates both
-/// consumers inline (Rust gauges + NATS router signal).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ComponentSnapshot {
-    pub kv_used_blocks: u64,
-    pub kv_total_blocks: u64,
-    /// Fractional cache usage, 0.0..1.0.
-    pub gpu_cache_usage: f32,
-    /// Fractional prefix cache hit rate, 0.0..1.0.
-    ///
-    /// Tri-state:
-    /// - `Some(x)`: engine measured a hit rate this interval (publish as gauge).
-    /// - `None`: no data yet OR engine has no prefix cache. The
-    ///   gauge is NOT updated — distinguishes "0% hits" (which is a
-    ///   legitimate measurement) from "we never measured."
-    ///
-    /// Each backend computes the value from its native counters.
-    pub kv_cache_hit_rate: Option<f32>,
-    pub dp_rank: u32,
 }
 
 /// Context handed to [`LLMEngine::setup_metrics`].
