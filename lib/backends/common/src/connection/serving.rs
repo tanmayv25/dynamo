@@ -163,8 +163,7 @@ impl CallContext {
 
     /// A context with the first-token notifier of the host. The call wrapper of the host uses
     /// it, so that the abort hold and the prefill completion share one signal.
-    #[doc(hidden)]
-    pub fn with_first_token_notifier(
+    pub(crate) fn with_first_token_notifier(
         inner: Arc<dyn AsyncEngineContext>,
         first_token: Option<FirstTokenNotifier>,
         metadata: BTreeMap<String, String>,

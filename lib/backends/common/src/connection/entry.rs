@@ -46,17 +46,30 @@ pub struct Entry {
     pub readiness: Option<watch::Receiver<bool>>,
     /// The LoRA adapters that the engine has now. The host follows the watch and publishes
     /// one model card for each adapter, under the entry. A change of the list stops no call.
+    ///
+    /// No host of this crate reads this part yet: the capability report gives it as
+    /// `off: not built on this branch`.
     pub loras: Option<watch::Receiver<Vec<LoraAdapter>>>,
     /// Where the KV events of the entry come from: one source for each data-parallel rank.
     /// Empty turns KV-aware routing off for the entry. The host rejects a connection whose
     /// entry has a source and no [`kv_cache_block_size`](TokenDescription::kv_cache_block_size).
     pub kv_events: Vec<KvEventSource>,
     /// The load that the engine reports. With `None` the host counts the calls in flight.
+    ///
+    /// No host of this crate reads this part yet: the capability report gives it as
+    /// `off: not built on this branch`, and the host counts the calls in flight.
     pub load: Option<LoadSource>,
     /// The controls and the updates of the engine. The host serves a route for each.
+    ///
+    /// No host of this crate reads this part yet: the capability report gives it as
+    /// `off: not built on this branch`.
     pub controls: Option<Controls>,
     /// One call that the host sends when the entry has no traffic, to see that it still
     /// answers.
+    ///
+    /// No host of this crate reads this part yet: the capability report gives it as
+    /// `off: not built on this branch`. The sidecar host sends the canary of the operator
+    /// (`DYN_HEALTH_CHECK_PAYLOAD`) if its health check is on and the operator set one.
     pub canary: Option<Canary>,
 }
 

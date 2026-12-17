@@ -15,7 +15,7 @@ use dynamo_backend_common::direct::{
 };
 use dynamo_backend_common::error::engine_shutdown;
 use dynamo_backend_common::plugins::EnginePluginRegistry;
-use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
+use dynamo_backend_common::plugins::resolve::EnginePluginRegistryHostExt;
 use dynamo_backend_common::testing::{FakeEntry, FakePlugin, fake_plugin_by_address};
 use dynamo_backend_common::{LLMEngineOutput, PreprocessedRequest, WorkerConfig};
 use dynamo_discovery::types::openai::chat_completions::{

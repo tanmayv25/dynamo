@@ -60,7 +60,7 @@ impl EnginePluginRegistryHostExt for EnginePluginRegistry {
         }
         plugin
             .validate(parameters)
-            .map_err(|source| EnginePluginRegistryError::Provider {
+            .map_err(|source| EnginePluginRegistryError::Parameters {
                 engine_type: name.to_string(),
                 source,
             })?;

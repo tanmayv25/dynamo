@@ -114,11 +114,11 @@ pub const DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES: NonZeroUsize =
 
 /// The bootstrap host of a prefill engine when neither
 /// [`SglangEngineOptions::bootstrap_host`] nor SGLang names a routable one.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum BootstrapHostFallback {
+/// The plugin chooses it from the host of the target, in each `connect`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BootstrapHostFallback {
     /// This process's routable address, then the endpoint's host when it is
     /// routable. For a process that runs beside SGLang, as the sidecar does.
-    #[default]
     LocalAddress,
     /// The host `endpoint` dials, as it is given. For a process on another
     /// host, whose own address is not SGLang's. The caller dials SGLang at an
@@ -164,12 +164,10 @@ pub struct SglangEngineOptions {
     pub transport: GrpcTransportConfig,
     /// Reachable host that decode engines use to connect to a prefill engine's
     /// disaggregation bootstrap port. By default it is derived from SGLang's
-    /// concrete `host`, then `dist_init_addr`, then `bootstrap_host_fallback`.
+    /// concrete `host`, then `dist_init_addr`, then a fallback that follows
+    /// the host of the target: the address of this process in a sidecar, and
+    /// the host that `endpoint` dials in a frontend.
     pub bootstrap_host: Option<String>,
-    /// The last fallback of `bootstrap_host`. [`SglangPlugin`](crate::SglangPlugin) sets it
-    /// from the host of the target in each `connect`: a value that a caller sets here is not
-    /// read.
-    pub bootstrap_host_fallback: BootstrapHostFallback,
     /// Maximum size, in bytes, of one event line in SGLang's native
     /// `/generate` stream. Each in-flight request may buffer up to this much.
     pub native_http_max_event_bytes: NonZeroUsize,
@@ -200,7 +198,6 @@ impl SglangEngineOptions {
             endpoint,
             transport: GrpcTransportConfig::default(),
             bootstrap_host: None,
-            bootstrap_host_fallback: BootstrapHostFallback::default(),
             native_http_max_event_bytes: DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES,
             structural_tag: None,
             encoder: SglangEncoderOptions::default(),
@@ -249,8 +246,12 @@ impl SglangEngineOptions {
 /// `connect_timeout` when that is shorter. Each wait uses what is left of it.
 /// Nothing that the call starts outlives its future: the watch task starts
 /// after the last wait.
+///
+/// `bootstrap_host_fallback` is the last fallback of the bootstrap host of a
+/// prefill engine. The plugin chooses it from the host of the target.
 pub(crate) async fn connect(
     options: SglangEngineOptions,
+    bootstrap_host_fallback: BootstrapHostFallback,
     connect_timeout: Duration,
 ) -> Result<SglangConnection, DynamoError> {
     options.validate()?;
@@ -264,7 +265,12 @@ pub(crate) async fn connect(
         },
         ..options
     };
-    end_at(deadline, budget, connect_by(options, deadline)).await
+    end_at(
+        deadline,
+        budget,
+        connect_by(options, bootstrap_host_fallback, deadline),
+    )
+    .await
 }
 
 /// Give what `connecting` gives, or a connection-timeout error at `deadline`.
@@ -285,6 +291,7 @@ async fn end_at<T>(
 
 async fn connect_by(
     options: SglangEngineOptions,
+    bootstrap_host_fallback: BootstrapHostFallback,
     deadline: Instant,
 ) -> Result<SglangConnection, DynamoError> {
     // The native encoder serves HTTP only, so it has no discovery RPCs.
@@ -293,7 +300,7 @@ async fn connect_by(
     } else {
         let discovery =
             client::bootstrap_discover(&options.endpoint, &options.transport, deadline).await?;
-        Bootstrap::from_discovered(options, discovery)?
+        Bootstrap::from_discovered(options, bootstrap_host_fallback, discovery)?
     };
     bootstrap.connect(deadline).await
 }
@@ -359,13 +366,13 @@ impl Bootstrap {
     /// A language worker, whose role and identity SGLang reports.
     fn from_discovered(
         options: SglangEngineOptions,
+        bootstrap_host_fallback: BootstrapHostFallback,
         discovery: EngineInfo,
     ) -> Result<Self, DynamoError> {
         let SglangEngineOptions {
             endpoint,
             transport,
             bootstrap_host,
-            bootstrap_host_fallback,
             native_http_max_event_bytes,
             structural_tag,
             encoder: _,
@@ -1270,6 +1277,7 @@ mod tests {
 
     use std::num::NonZeroUsize;
 
+    use dynamo_backend_common::connection::{EngineTarget, HostKind};
     use dynamo_backend_common::structural_tag::StructuralTagFlag;
     use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
     use dynamo_backend_common::{BackendError, DynamoError, ErrorType, ModelInput, WorkerConfig};
@@ -1279,13 +1287,14 @@ mod tests {
     use super::{
         Bootstrap, BootstrapHostFallback, Description, DisaggregationMode, DiscoveredKvEventSource,
         EngineInfo, SglangEncoderOptions, SglangEngineOptions, WORKER_GROUP_KEY,
-        combined_token_limit, discovery_bootstrap_port, end_at, lacks_draft_reserve,
-        omitted_max_tokens_default, resolve_bootstrap_host, resolve_bootstrap_host_with_local,
-        sglang_eagle_enabled,
+        combined_token_limit, discovery_bootstrap_port, end_at, is_routable_host,
+        lacks_draft_reserve, omitted_max_tokens_default, resolve_bootstrap_host,
+        resolve_bootstrap_host_with_local, sglang_eagle_enabled,
     };
     use crate::client;
     use crate::discovery;
     use crate::node::node_of;
+    use crate::plugin::bootstrap_host_fallback;
     use crate::proto as pb;
 
     /// The description of one listener's node.
@@ -1384,6 +1393,10 @@ mod tests {
         }
     }
 
+    /// The fallback of a sidecar target, for the tests that do not read it:
+    /// none of them reaches the fallback of the bootstrap host.
+    const FALLBACK: BootstrapHostFallback = BootstrapHostFallback::LocalAddress;
+
     fn options() -> SglangEngineOptions {
         let endpoint = GrpcEndpoint::parse("worker.example:30001", "--grpc-endpoint").unwrap();
         SglangEngineOptions {
@@ -1417,7 +1430,7 @@ mod tests {
                 reported.server.disaggregation_mode = mode.into();
             });
             discovery.served_model_name = Some("public-model".into());
-            let bootstrap = Bootstrap::from_discovered(options, discovery).unwrap();
+            let bootstrap = Bootstrap::from_discovered(options, FALLBACK, discovery).unwrap();
             let config = &bootstrap.worker;
 
             assert_eq!(config.namespace, "test-namespace");
@@ -1472,6 +1485,7 @@ mod tests {
             options.worker.tool_call_parser = cli_tools.map(str::to_string);
             let config = Bootstrap::from_discovered(
                 options,
+                FALLBACK,
                 discovery(|reported| {
                     reported.model.reasoning_parser = Some("native-reasoning".into());
                     reported.model.tool_call_parser = Some("native-tools".into());
@@ -1485,6 +1499,7 @@ mod tests {
         for native in [Some(String::new()), None] {
             let config = Bootstrap::from_discovered(
                 options(),
+                FALLBACK,
                 discovery(|reported| {
                     reported.model.reasoning_parser = native.clone();
                     reported.model.tool_call_parser = native;
@@ -1502,7 +1517,8 @@ mod tests {
         let resolved = |flag: Option<StructuralTagFlag>| {
             let mut options = options();
             options.structural_tag = flag;
-            let bootstrap = Bootstrap::from_discovered(options, discovery(|_| {})).unwrap();
+            let bootstrap =
+                Bootstrap::from_discovered(options, FALLBACK, discovery(|_| {})).unwrap();
             bootstrap.worker.structural_tag
         };
         // No setting: on, as the sidecar is without `--dyn-structural-tag`.
@@ -1533,7 +1549,7 @@ mod tests {
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
     async fn connect_error(options: SglangEngineOptions) -> DynamoError {
-        let Err(error) = super::connect(options, CONNECT_TIMEOUT).await else {
+        let Err(error) = super::connect(options, FALLBACK, CONNECT_TIMEOUT).await else {
             panic!("the options must be rejected");
         };
         assert_eq!(
@@ -1639,7 +1655,7 @@ mod tests {
                 reported.server.disaggregation_mode = mode.into();
                 reported.deployment.disaggregation_bootstrap_port = Some(4100);
             });
-            match Bootstrap::from_discovered(options, info) {
+            match Bootstrap::from_discovered(options, FALLBACK, info) {
                 Ok(bootstrap) => {
                     assert_eq!(mode, "aggregated");
                     assert!(bootstrap.route_to_encoder);
@@ -1661,7 +1677,7 @@ mod tests {
     async fn unrepresentable_startup_deadline_is_rejected_not_a_panic() {
         let mut options = options();
         options.transport.startup_deadline = Duration::MAX;
-        let Err(error) = super::connect(options, CONNECT_TIMEOUT).await else {
+        let Err(error) = super::connect(options, FALLBACK, CONNECT_TIMEOUT).await else {
             panic!("a startup deadline past the clock's range must be rejected");
         };
         assert_eq!(
@@ -1677,7 +1693,7 @@ mod tests {
         options.transport.retry_interval = Duration::ZERO;
         // Reaching discovery would retry the fixture's unanswered endpoint
         // without a pause until the startup deadline.
-        let Err(error) = super::connect(options, CONNECT_TIMEOUT).await else {
+        let Err(error) = super::connect(options, FALLBACK, CONNECT_TIMEOUT).await else {
             panic!("a zero retry interval must be rejected");
         };
         assert_eq!(
@@ -1695,7 +1711,7 @@ mod tests {
             reported.server.port = 65_536;
             reported.deployment.nnodes = 2;
         });
-        Bootstrap::from_discovered(options(), info.clone()).unwrap();
+        Bootstrap::from_discovered(options(), FALLBACK, info.clone()).unwrap();
         let port_error = info.http_port.as_ref().unwrap().as_ref().unwrap_err();
         assert!(port_error.to_string().contains("GetServerInfo.port"));
         let kv_error = info.kv_events.as_ref().unwrap_err();
@@ -2315,6 +2331,57 @@ mod tests {
             )
             .unwrap();
             assert_eq!(host.as_deref(), Some("127.0.0.1"), "{endpoint}");
+        }
+    }
+
+    /// The rule of the one read of the host kind
+    /// (`plugin::bootstrap_host_fallback`), from the target to the bootstrap
+    /// host of a prefill engine. The engine reports no routable host and is
+    /// dialed at loopback, so the fallback decides: a direct target gives the
+    /// host of the endpoint as it is given, and a sidecar target gives the
+    /// address of this process, never the loopback host of the endpoint.
+    #[test]
+    fn a_direct_target_gives_the_host_of_the_endpoint_and_a_sidecar_target_the_local_address() {
+        let bootstrap_host = |host: HostKind| {
+            let target = EngineTarget::new("127.0.0.1:30001", host, WorkerConfig::default());
+            let endpoint = GrpcEndpoint::parse(target.url(), "--engine-url").unwrap();
+            let prefill = discovery(|reported| {
+                reported.server.disaggregation_mode = "prefill".into();
+                reported.server.host = "0.0.0.0".into();
+                reported.deployment.disaggregation_bootstrap_port = Some(4100);
+            });
+            Bootstrap::from_discovered(
+                SglangEngineOptions::new(endpoint),
+                bootstrap_host_fallback(target.host),
+                prefill,
+            )
+            .map(|bootstrap| bootstrap.bootstrap_host)
+        };
+
+        assert_eq!(
+            bootstrap_host(HostKind::Direct).unwrap().as_deref(),
+            Some("127.0.0.1")
+        );
+
+        // The address of this process is a fact of the machine of the test.
+        let local = dynamo_runtime::utils::local_ip_for_advertise();
+        let sidecar = bootstrap_host(HostKind::Sidecar);
+        if is_routable_host(&local) {
+            assert_eq!(sidecar.unwrap().as_deref(), Some(local.as_str()));
+        } else {
+            // A machine with no routable address: the sidecar rule refuses the
+            // loopback host of the endpoint, which the direct rule gave.
+            let error = sidecar.unwrap_err();
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("could not derive a routable prefill bootstrap host"),
+                "{error}"
+            );
         }
     }
 

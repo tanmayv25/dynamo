@@ -228,13 +228,6 @@ impl Context {
         self
     }
 
-    /// Attach the `engine.generate` span. The caller captures
-    /// `Span::current()` outside the spawn_blocking boundary.
-    pub fn with_span(mut self, span: tracing::Span) -> Self {
-        self.span = Some(span);
-        self
-    }
-
     pub fn trace_context(&self) -> Option<&DistributedTraceContext> {
         self.trace_context.as_ref()
     }

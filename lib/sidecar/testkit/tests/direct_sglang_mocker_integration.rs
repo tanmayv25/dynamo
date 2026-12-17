@@ -11,7 +11,7 @@ use std::time::Duration;
 use dynamo_backend_common::DisaggregationMode;
 use dynamo_backend_common::connection::{EngineParameters, HostKind};
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec, serve_direct_engines};
-use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
+use dynamo_backend_common::plugins::resolve::EnginePluginRegistryHostExt;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::pipeline::RouterMode;
 use dynamo_sidecar_testkit::{bounded, control::Controller};

@@ -36,9 +36,9 @@
 //! # What belongs here
 //!
 //! - The registry, the parameters of an engine type, and their errors.
-//! - No type that only a host names: those are in [`host`], and plugin crates do not import it.
+//! - No type that only a host names: those are in [`resolve`], and plugin crates do not import it.
 
-pub mod host;
+pub mod resolve;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -61,26 +61,28 @@ impl EngineParameters {
     }
 
     /// Parameters from a JSON object.
-    pub fn from_json(json: &str) -> Result<Self, EngineProviderError> {
+    pub fn from_json(json: &str) -> Result<Self, EngineParametersError> {
         let value: serde_json::Value = serde_json::from_str(json)
-            .map_err(|error| EngineProviderError::new(format!("parameters: {error}")))?;
+            .map_err(|error| EngineParametersError::new(format!("parameters: {error}")))?;
         if !value.is_object() {
-            return Err(EngineProviderError::new("parameters must be a JSON object"));
+            return Err(EngineParametersError::new(
+                "parameters must be a JSON object",
+            ));
         }
         Ok(Self(value))
     }
 
     /// Deserialize into a plugin-owned type. Give it `#[serde(deny_unknown_fields)]` so a
     /// mistyped key fails at startup.
-    pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, EngineProviderError> {
-        T::deserialize(&self.0).map_err(|error| EngineProviderError::new(error.to_string()))
+    pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, EngineParametersError> {
+        T::deserialize(&self.0).map_err(|error| EngineParametersError::new(error.to_string()))
     }
 
     /// Reject any parameter, for an engine type that takes none.
-    pub fn expect_none(&self) -> Result<(), EngineProviderError> {
+    pub fn expect_none(&self) -> Result<(), EngineParametersError> {
         match &self.0 {
             serde_json::Value::Object(map) if map.is_empty() => Ok(()),
-            _ => Err(EngineProviderError::new(
+            _ => Err(EngineParametersError::new(
                 "this engine type takes no parameters",
             )),
         }
@@ -90,11 +92,11 @@ impl EngineParameters {
 /// Why a plugin refuses the parameters of its engine type.
 #[derive(Debug, Error)]
 #[error("{message}")]
-pub struct EngineProviderError {
+pub struct EngineParametersError {
     message: String,
 }
 
-impl EngineProviderError {
+impl EngineParametersError {
     /// Construct an error suitable for user-facing startup diagnostics.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
@@ -104,7 +106,7 @@ impl EngineProviderError {
 }
 
 /// A plugin refuses parameters with the error that the options of its engine give.
-impl From<DynamoError> for EngineProviderError {
+impl From<DynamoError> for EngineParametersError {
     fn from(error: DynamoError) -> Self {
         Self::new(error.to_string())
     }
@@ -131,10 +133,10 @@ pub enum EnginePluginRegistryError {
         supported: String,
     },
     #[error("invalid parameters for engine type {engine_type:?}: {source}")]
-    Provider {
+    Parameters {
         engine_type: String,
         #[source]
-        source: EngineProviderError,
+        source: EngineParametersError,
     },
 }
 
@@ -197,7 +199,7 @@ impl EnginePluginRegistry {
 mod tests {
     use async_trait::async_trait;
 
-    use super::host::EnginePluginRegistryHostExt;
+    use super::resolve::EnginePluginRegistryHostExt;
     use super::*;
     use crate::connection::{EngineConnection, EngineTarget};
 
@@ -214,7 +216,7 @@ mod tests {
             &self.hosts
         }
 
-        fn validate(&self, parameters: &EngineParameters) -> Result<(), EngineProviderError> {
+        fn validate(&self, parameters: &EngineParameters) -> Result<(), EngineParametersError> {
             parameters.expect_none()
         }
 
@@ -287,7 +289,7 @@ mod tests {
         };
         assert!(matches!(
             error,
-            EnginePluginRegistryError::Provider { ref engine_type, .. } if engine_type == "echo"
+            EnginePluginRegistryError::Parameters { ref engine_type, .. } if engine_type == "echo"
         ));
     }
 

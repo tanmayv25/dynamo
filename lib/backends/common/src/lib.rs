@@ -70,7 +70,7 @@ pub use args::CommonArgs;
 pub use connection::{
     AbortSlot, CallContext, Canary, ComponentSnapshot, ControlHandler, ControlInfo, ControlKind,
     Controls, DEFAULT_CONNECT_TIMEOUT, Description, EngineConnection, EngineParameters,
-    EnginePlugin, EngineProviderError, EngineTarget, Entry, EntryList, EntryServing, Frame,
+    EngineParametersError, EnginePlugin, EngineTarget, Entry, EntryList, EntryServing, Frame,
     FrameHead, FrameKind, FrameReplyHead, Frames, FramesDescription, HEALTH_CHECK_KEY, HostKind,
     ItemStream, Json, JsonHead, KvEventSource, LoadSource, LoadStream, LoraAdapter, MetricsText,
     OnPublisherReady, Operation, Payload, PayloadKind, ReleaseRule, ReplyStream, Serving, Shapes,

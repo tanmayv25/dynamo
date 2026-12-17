@@ -3,14 +3,15 @@
 
 """Shared helpers for canary payload construction and detection.
 
-Producer side: :func:`build_health_check_payload` — engines call this from
-``LLMEngine.health_check_payload()`` with a BOS token and optional
-backend-specific ``extras``; it merges extras into a 1-token default,
-applies any ``DYN_HEALTH_CHECK_PAYLOAD`` operator override, and stamps the
-``_HEALTH_CHECK`` marker.
+Producer side: :func:`build_health_check_payload` makes the token canary
+from a BOS token and optional backend-specific ``extras``; it merges the
+extras into a 1-token default, applies any ``DYN_HEALTH_CHECK_PAYLOAD``
+operator override, and stamps the ``_HEALTH_CHECK`` marker.
+:func:`build_raw_health_check_payload` does the same for a request body
+that has no tokens.
 
-Consumer side: :func:`is_probe` — engines call this from ``generate()`` to
-detect canary requests and bypass cross-worker coordination.
+Consumer side: :func:`is_probe` — a request handler calls this to detect a
+canary request and skip the work that only a real request needs.
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ def build_health_check_payload(
 
 
 def build_raw_health_check_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Raw (non-token) canary payload for RawEngine / DiffusionEngine workers.
+    """Raw (non-token) canary payload, for a worker whose requests are not tokens.
 
     ``payload`` is the OpenAI-shaped request body the canary sends through
     ``generate`` (e.g. an image-generation request). Applies the
@@ -84,7 +85,7 @@ def bos_token_id_or(tokenizer: Any, default: int = 1) -> int:
 
 
 def parse_health_check_payload_cli(value: Optional[str]) -> Optional[dict[str, Any]]:
-    """Parse a ``--health-check-payload`` value (JSON or ``@/path``) into a dict.
+    """Parse a canary payload of the operator (JSON or ``@/path``) into a dict.
 
     Invalid input logs a warning and returns ``None`` so the engine default
     still applies. The ``_HEALTH_CHECK`` marker is stamped on success.
@@ -98,11 +99,11 @@ def parse_health_check_payload_cli(value: Optional[str]) -> Optional[dict[str, A
         else:
             parsed = json.loads(value)
     except (json.JSONDecodeError, FileNotFoundError, OSError) as e:
-        logger.warning("Failed to parse --health-check-payload value: %s", e)
+        logger.warning("Failed to parse the health-check payload: %s", e)
         return None
     if not isinstance(parsed, dict):
         logger.warning(
-            "--health-check-payload must be a JSON object; got %s",
+            "The health-check payload must be a JSON object; got %s",
             type(parsed).__name__,
         )
         return None

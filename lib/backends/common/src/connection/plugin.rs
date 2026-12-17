@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 
 use super::connection::EngineConnection;
 use crate::error::{DynamoError, invalid_argument};
-use crate::plugins::{EngineParameters, EngineProviderError};
+use crate::plugins::{EngineParameters, EngineParametersError};
 use crate::worker::WorkerConfig;
 
 /// The time limit of one `connect`: 30 s, on each host. A host can give a shorter limit in
@@ -59,7 +59,7 @@ pub trait EnginePlugin: Send + Sync + 'static {
     ///
     /// It gets the parameters only. A check that also reads the worker settings of the target
     /// (the role, for example) is made in `connect`, with the class invalid argument.
-    fn validate(&self, _parameters: &EngineParameters) -> Result<(), EngineProviderError> {
+    fn validate(&self, _parameters: &EngineParameters) -> Result<(), EngineParametersError> {
         Ok(())
     }
 

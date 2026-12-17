@@ -60,19 +60,6 @@ pub fn mock_context() -> Arc<dyn AsyncEngineContext> {
     Context::<()>::new(()).context()
 }
 
-/// Context that auto-triggers `stop_generating()` after `after` has elapsed.
-///
-/// Must be called from within a running tokio runtime (uses `tokio::spawn`).
-pub fn cancelling_context(after: Duration) -> Arc<dyn AsyncEngineContext> {
-    let ctx = Context::<()>::new(()).context();
-    let ctx2 = ctx.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(after).await;
-        ctx2.stop_generating();
-    });
-    ctx
-}
-
 /// Which conformance check failed, and why.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1300,7 +1287,7 @@ mod plugin_kit_tests {
     use crate::engine::{LLMEngineOutputExt, usage};
     use crate::error::{BackendError, ErrorType, engine_shutdown, worker_unavailable};
     use crate::host::accept::{NO_ENTRIES, is_configuration_error};
-    use crate::plugins::{EngineParameters, EngineProviderError};
+    use crate::plugins::{EngineParameters, EngineParametersError};
     use crate::worker::WorkerConfig;
 
     const ADDRESS: &str = "http://127.0.0.1:30001";
@@ -2058,8 +2045,10 @@ mod plugin_kit_tests {
             self.0.hosts()
         }
 
-        fn validate(&self, _parameters: &EngineParameters) -> Result<(), EngineProviderError> {
-            Err(EngineProviderError::new("the fake refuses the parameters"))
+        fn validate(&self, _parameters: &EngineParameters) -> Result<(), EngineParametersError> {
+            Err(EngineParametersError::new(
+                "the fake refuses the parameters",
+            ))
         }
 
         async fn connect(

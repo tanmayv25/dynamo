@@ -6,8 +6,7 @@
 use std::num::NonZeroUsize;
 
 use dynamo_sglang::{
-    BootstrapHostFallback, DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEncoderOptions,
-    SglangEngineOptions,
+    DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEncoderOptions, SglangEngineOptions,
 };
 use dynamo_sidecar_common::SidecarArgs;
 
@@ -70,8 +69,6 @@ impl Args {
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
             bootstrap_host: self.bootstrap_host,
-            // The sidecar runs beside SGLang, so its own address is SGLang's.
-            bootstrap_host_fallback: BootstrapHostFallback::LocalAddress,
             native_http_max_event_bytes: self.native_http_max_event_bytes,
             structural_tag: common.dyn_structural_tag.take(),
             encoder: SglangEncoderOptions {
@@ -150,10 +147,6 @@ mod tests {
         assert_eq!(options.transport.retry_interval, Duration::from_secs(2));
         assert_eq!(options.transport.startup_deadline, Duration::from_secs(11));
         assert_eq!(options.bootstrap_host.as_deref(), Some("prefill.example"));
-        assert_eq!(
-            options.bootstrap_host_fallback,
-            BootstrapHostFallback::LocalAddress
-        );
         assert_eq!(options.native_http_max_event_bytes.get(), 4096);
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));

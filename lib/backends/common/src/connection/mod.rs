@@ -67,7 +67,7 @@ pub use serving::{AbortSlot, CallContext, ItemStream, Payload, ReplyStream, Serv
 
 // The two types of the plugin trait that are not of this module, so that the author of a
 // plugin imports from one place.
-pub use crate::plugins::{EngineParameters, EngineProviderError};
+pub use crate::plugins::{EngineParameters, EngineParametersError};
 
 #[cfg(test)]
 mod tests {

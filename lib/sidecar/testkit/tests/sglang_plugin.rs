@@ -19,7 +19,7 @@ use dynamo_backend_common::testing::{
     ConformanceMode, mock_context, run_plugin_conformance, token_call, tokens_serving,
 };
 use dynamo_backend_common::{
-    AsyncEngineContext, BackendError, ErrorType, FinishReason, WorkerConfig,
+    AsyncEngineContext, BackendError, DisaggregationMode, ErrorType, FinishReason, WorkerConfig,
 };
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
 use dynamo_sglang::{GrpcEndpoint, SglangEngineOptions, SglangPlugin};
@@ -433,6 +433,85 @@ async fn the_abort_of_a_call_is_set_when_call_returns_and_reaches_its_own_genera
 /// target that the sidecar makes from its command line, and the registered plugin with the
 /// target of a frontend, which has no parameters. The Mocker suite runs it for an encode
 /// entry too, against its fake native encoder.
+/// `connect` gives the engine the fallback of the host kind of its target, for the bootstrap
+/// host of a prefill engine. The fake server reports only loopback for its host and is dialed
+/// at loopback, so the fallback decides: the direct target gives the host of the endpoint, and
+/// the sidecar target gives the address of this process, never the loopback host of the
+/// endpoint.
+#[tokio::test]
+async fn the_bootstrap_host_of_a_prefill_engine_follows_the_host_of_the_target() {
+    bounded(
+        "the bootstrap host of a prefill engine on each host",
+        async {
+            let mut fixture = Fixture::start(
+                Controller::default(),
+                FixtureConfig {
+                    disaggregation_mode: DisaggregationMode::Prefill,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            let direct = EngineTarget::new(
+                fixture.endpoint(),
+                HostKind::Direct,
+                WorkerConfig::default(),
+            );
+            let connection = connect_with_limit(&SglangPlugin::default(), &direct)
+                .await
+                .expect("the direct target connects");
+            let entry = accept(direct.host, connection.entries())
+                .map_err(|rejection| rejection.to_string())
+                .unwrap()
+                .served;
+            let tokens = entry.description.tokens.as_ref().unwrap();
+            assert_eq!(tokens.bootstrap_host.as_deref(), Some("127.0.0.1"));
+            connection.close().await;
+
+            let (plugin, sidecar) = fixture.plugin_and_target();
+            assert_eq!(sidecar.host, HostKind::Sidecar);
+            // The address of this process is a fact of the machine of the test.
+            let local = dynamo_runtime::utils::local_ip_for_advertise();
+            let routable = local
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| !address.is_loopback() && !address.is_unspecified());
+            match connect_with_limit(&plugin, &sidecar).await {
+                Ok(connection) => {
+                    assert!(
+                        routable,
+                        "the sidecar target gave a host with no routable address"
+                    );
+                    let entry = accept(sidecar.host, connection.entries())
+                        .map_err(|rejection| rejection.to_string())
+                        .unwrap()
+                        .served;
+                    let tokens = entry.description.tokens.as_ref().unwrap();
+                    assert_eq!(tokens.bootstrap_host.as_deref(), Some(local.as_str()));
+                    connection.close().await;
+                }
+                // A machine with no routable address: the sidecar rule refuses the loopback host
+                // of the endpoint, which the direct rule gave.
+                Err(error) => {
+                    assert!(!routable, "{error}");
+                    assert_eq!(
+                        error.error_type(),
+                        ErrorType::Backend(BackendError::InvalidArgument),
+                        "{error}"
+                    );
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("could not derive a routable prefill bootstrap host"),
+                        "{error}"
+                    );
+                }
+            }
+            fixture.shutdown().await;
+        },
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn the_plugin_passes_the_conformance_suite_for_tokens() {
     bounded("the conformance suite", async {

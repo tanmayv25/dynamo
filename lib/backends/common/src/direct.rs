@@ -890,7 +890,7 @@ mod tests {
     use tokio::time::Instant;
 
     use super::*;
-    use crate::connection::{EngineConnection, EngineProviderError, Shapes, TokenDescription};
+    use crate::connection::{EngineConnection, EngineParametersError, Shapes, TokenDescription};
     use crate::disagg::DisaggregationMode;
     use crate::error::{cannot_connect, engine_shutdown};
     use crate::host::accept::{
@@ -1565,7 +1565,7 @@ mod tests {
                 self.0.hosts()
             }
 
-            fn validate(&self, parameters: &EngineParameters) -> Result<(), EngineProviderError> {
+            fn validate(&self, parameters: &EngineParameters) -> Result<(), EngineParametersError> {
                 parameters.expect_none()
             }
 

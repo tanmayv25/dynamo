@@ -4,21 +4,11 @@
 use std::fmt;
 
 use dynamo_backend_common::DynamoError;
-use dynamo_backend_common::error::invalid_argument;
 
 #[derive(Debug)]
 pub enum SidecarStartupError {
     Cli(clap::Error),
     Dynamo(DynamoError),
-}
-
-impl SidecarStartupError {
-    pub fn into_dynamo(self) -> DynamoError {
-        match self {
-            Self::Cli(error) => invalid_argument(error.to_string()),
-            Self::Dynamo(error) => error,
-        }
-    }
 }
 
 impl fmt::Display for SidecarStartupError {

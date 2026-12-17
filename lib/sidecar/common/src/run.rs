@@ -323,7 +323,7 @@ mod tests {
 
     use dynamo_backend_common::WorkerConfig;
     use dynamo_backend_common::connection::{EngineConnection, EngineParameters};
-    use dynamo_backend_common::connection::{EngineProviderError, PayloadKind};
+    use dynamo_backend_common::connection::{EngineParametersError, PayloadKind};
     use dynamo_backend_common::error::{cannot_connect, engine_shutdown};
     use dynamo_backend_common::host::accept::{MORE_THAN_ONE_ENTRY, NO_ENTRIES};
     use dynamo_backend_common::host::limits::CONNECT_TIMER_MARGIN;
@@ -378,9 +378,9 @@ mod tests {
             self.fake.hosts()
         }
 
-        fn validate(&self, _parameters: &EngineParameters) -> Result<(), EngineProviderError> {
+        fn validate(&self, _parameters: &EngineParameters) -> Result<(), EngineParametersError> {
             if self.refuses_parameters {
-                return Err(EngineProviderError::new("unknown field `speed`"));
+                return Err(EngineParametersError::new("unknown field `speed`"));
             }
             Ok(())
         }

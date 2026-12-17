@@ -208,9 +208,8 @@ pub struct WorkerConfig {
     /// indexer.
     pub disaggregation_mode: DisaggregationMode,
     /// Operator override of the canary. `Worker` resolves precedence: this
-    /// field > `DYN_HEALTH_CHECK_PAYLOAD` env. Python sets this via
-    /// `--health-check-payload` / env; Rust-only launchers leave it `None`
-    /// and let `Worker` read the env directly. With neither, the endpoint
+    /// field > `DYN_HEALTH_CHECK_PAYLOAD` env. A launcher that leaves it
+    /// `None` lets `Worker` read the env directly. With neither, the endpoint
     /// has no canary.
     pub health_check_payload: Option<serde_json::Value>,
     /// Structural-tag guided-decoding policy. Presence enables structural tags.
@@ -947,10 +946,11 @@ impl Worker {
         // — discovery unregister, grace period, drain, close — finishes.
         let _orchestrator_registration = endpoint.drt().register_graceful_task();
 
-        // The operator sets the canary. Precedence: WorkerConfig (Python
-        // argparse plumbs CLI/env here) > DYN_HEALTH_CHECK_PAYLOAD env. Each
-        // one gets the `_HEALTH_CHECK` marker so an engine can branch on a
-        // probe. With neither, the endpoint has no canary.
+        // The operator sets the canary. Precedence:
+        // `WorkerConfig::health_check_payload` (set by the launcher) >
+        // DYN_HEALTH_CHECK_PAYLOAD env. Each one gets the `_HEALTH_CHECK`
+        // marker so an engine can branch on a probe. With neither, the
+        // endpoint has no canary.
         let probe = operator_canary_payload(&config);
 
         let mut builder = endpoint

@@ -50,7 +50,7 @@ pub fn default_registry() -> EnginePluginRegistry {
 #[cfg(test)]
 mod tests {
     use dynamo_backend_common::connection::{EngineParameters, HostKind};
-    use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
+    use dynamo_backend_common::plugins::resolve::EnginePluginRegistryHostExt;
 
     use super::*;
 

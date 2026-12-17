@@ -17,7 +17,7 @@ use pyo3_async_runtimes::TaskLocals;
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
 use dynamo_backend_common::connection::{EngineParameters, EnginePlugin, HostKind};
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec};
-use dynamo_backend_common::plugins::{self, host::EnginePluginRegistryHostExt};
+use dynamo_backend_common::plugins::{self, resolve::EnginePluginRegistryHostExt};
 use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
 use dynamo_kv_indexer::host::ApproximateCachePolicyKind as RsApproximateCachePolicyKind;

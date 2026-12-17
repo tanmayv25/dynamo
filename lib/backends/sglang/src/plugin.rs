@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::connection::{EngineConnection, EnginePlugin, EngineTarget, HostKind};
 use dynamo_backend_common::plugins::{
-    EngineParameters, EnginePluginRegistry, EnginePluginRegistryError, EngineProviderError,
+    EngineParameters, EngineParametersError, EnginePluginRegistry, EnginePluginRegistryError,
 };
 use dynamo_backend_common::structural_tag::StructuralTagFlag;
 use dynamo_backend_common::transport::GrpcTransportConfig;
@@ -43,15 +43,13 @@ pub struct SglangParameters {
 
 impl SglangParameters {
     /// The parameters that rebuild `options` in `connect`: every setting but the engine's
-    /// address and the worker configuration, which the target carries, and the bootstrap-host
-    /// fallback, which follows the host.
+    /// address and the worker configuration, which the target carries.
     pub fn from_options(options: &SglangEngineOptions) -> Self {
         // Exhaustive, so a new option fails to compile until it is carried.
         let SglangEngineOptions {
             endpoint: _,
             transport,
             bootstrap_host,
-            bootstrap_host_fallback: _,
             native_http_max_event_bytes,
             structural_tag,
             encoder,
@@ -119,7 +117,7 @@ impl EnginePlugin for SglangPlugin {
         &[HostKind::Direct, HostKind::Sidecar]
     }
 
-    fn validate(&self, parameters: &EngineParameters) -> Result<(), EngineProviderError> {
+    fn validate(&self, parameters: &EngineParameters) -> Result<(), EngineParametersError> {
         let parameters = match &self.parameters {
             Some(parameters) => parameters.clone(),
             None => parameters.deserialize()?,
@@ -138,9 +136,9 @@ impl EnginePlugin for SglangPlugin {
         let mut options =
             SglangEngineOptions::new(GrpcEndpoint::parse(target.url(), "--engine-url")?);
         parameters.apply(&mut options);
-        options.bootstrap_host_fallback = bootstrap_host_fallback(target.host);
         options.worker = target.worker.clone();
-        let connection = engine::connect(options, target.connect_timeout).await?;
+        let fallback = bootstrap_host_fallback(target.host);
+        let connection = engine::connect(options, fallback, target.connect_timeout).await?;
         Ok(Box::new(connection))
     }
 }
@@ -153,8 +151,8 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
 
 /// A prefill engine's bootstrap host falls back to this process's address in a sidecar, which
 /// runs beside SGLang, and to the host the engine is dialed at from a frontend, whose own address
-/// is not SGLang's.
-fn bootstrap_host_fallback(host: HostKind) -> BootstrapHostFallback {
+/// is not SGLang's. The one read of the host kind in the crate.
+pub(crate) fn bootstrap_host_fallback(host: HostKind) -> BootstrapHostFallback {
     match host {
         HostKind::Direct => BootstrapHostFallback::EndpointHost,
         _ => BootstrapHostFallback::LocalAddress,
@@ -165,7 +163,7 @@ fn bootstrap_host_fallback(host: HostKind) -> BootstrapHostFallback {
 mod tests {
     use std::time::Duration;
 
-    use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
+    use dynamo_backend_common::plugins::resolve::EnginePluginRegistryHostExt;
     use dynamo_backend_common::{BackendError, ErrorType, WorkerConfig};
 
     use super::*;

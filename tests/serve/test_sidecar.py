@@ -4,7 +4,6 @@
 """E2E coverage for native-gRPC sidecar launch scripts."""
 
 import importlib.util
-import json
 import os
 import pathlib
 from dataclasses import dataclass, field, replace
@@ -18,7 +17,6 @@ from tests.utils.constants import DynamoPortRange
 from tests.utils.engine_metrics import EngineMetrics, SGLangMetricsChecker
 from tests.utils.engine_process import EngineConfig
 from tests.utils.gpu_args import map_cuda_visible_devices
-from tests.utils.output_paths import resolve_test_output_path
 from tests.utils.payload_builder import (
     chat_logprobs_and_structured_output_payloads,
     disaggregated_kv_routing_payload,
@@ -31,11 +29,7 @@ from tests.utils.payload_builder import (
     sglang_generate_cancellation_payloads,
     structured_output_payloads,
 )
-from tests.utils.payloads import (
-    EncoderImagePayload,
-    KvTransferPayload,
-    OmittedMaxTokensChatPayload,
-)
+from tests.utils.payloads import KvTransferPayload, OmittedMaxTokensChatPayload
 from tests.utils.port_utils import allocate_contiguous_ports, deallocate_ports
 
 sglang_sidecar_dir = os.environ.get("SGLANG_SIDECAR_DIR") or os.path.join(
@@ -146,11 +140,6 @@ class SidecarConfig(EngineConfig):
     gpu_env: dict[str, tuple[int, ...]] = field(default_factory=dict)
     # Variable name -> (block size, range); set to the first port of a reserved block.
     port_env: dict[str, tuple[int, DynamoPortRange]] = field(default_factory=dict)
-    # Upload the test LoRA adapter to MinIO before launch.
-    needs_minio_lora: bool = False
-    engine_args: dict | None = None
-    chat_template: str | None = None
-    payload_fixture: str | None = None
 
 
 def _on_first_gpu(*names: str) -> dict[str, tuple[int, ...]]:
@@ -373,53 +362,6 @@ def sidecar_config_test(request, monkeypatch, discovery_backend):
         config.model = snapshot_download(
             config.model, revision=revision, local_files_only=True
         )
-    if config.engine_args is not None or config.chat_template is not None:
-        tmp_path = request.getfixturevalue("tmp_path")
-        if config.engine_args is not None:
-            ports = request.getfixturevalue("dynamo_dynamic_ports")
-            engine_args = tmp_path / "engine.json"
-            engine_args.write_text(
-                json.dumps(config.engine_args).replace(
-                    "{kv_event_port}", str(ports.kv_event_ports[0])
-                )
-            )
-            config.env["AGG_ENGINE_ARGS"] = str(engine_args)
-        if config.chat_template is not None:
-            template = tmp_path / "chat.jinja"
-            template.write_text(config.chat_template)
-            config.env["DYN_CUSTOM_JINJA_TEMPLATE"] = str(template)
-    if config.payload_fixture:
-        config.request_payloads = [request.getfixturevalue(config.payload_fixture)]
-    if isinstance(config.request_payloads[0], EncoderImagePayload):
-        tmp_path = request.getfixturevalue("tmp_path")
-        common_options = {
-            "max_batch_size": 1,
-            "max_num_tokens": 2048,
-            "multimodal_config": {"encoder_cache_max_bytes": 0},
-        }
-        encoder_options = tmp_path / "native-encoder.json"
-        encoder_options.write_text(json.dumps(common_options))
-        options = tmp_path / "native-epd.json"
-        options.write_text(
-            json.dumps(
-                {
-                    **common_options,
-                    "kv_cache_config": {
-                        "max_tokens": 2048,
-                        "free_gpu_memory_fraction": 0.10,
-                        "enable_block_reuse": False,
-                    },
-                }
-            )
-        )
-        config = replace(
-            config,
-            env={
-                **config.env,
-                "EPD_ENCODER_ARGS": str(encoder_options),
-                "EPD_ENGINE_ARGS": str(options),
-            },
-        )
     monkeypatch.setenv("MODEL", config.model)
     monkeypatch.setenv("DYN_DISCOVERY_BACKEND", discovery_backend)
     monkeypatch.setenv("DYN_NAMESPACE", f"sidecar-{generate_random_suffix()}")
@@ -437,8 +379,6 @@ def sidecar_config_test(request, monkeypatch, discovery_backend):
         ports = allocate_contiguous_ports(1, block_size, port_range.value)
         request.addfinalizer(lambda ports=ports: deallocate_ports(ports))
         monkeypatch.setenv(name, str(ports[0]))
-    if config.needs_minio_lora:
-        request.getfixturevalue("minio_lora_service")
     return config
 
 
@@ -458,44 +398,10 @@ def test_serve_deployment(
     dynamo_dynamic_ports,
     num_system_ports,
     predownload_models,
-    tmp_path,
-    monkeypatch,
 ):
     """Launch a sidecar deployment and run its configured request payloads."""
     assert (
         num_system_ports >= 2
     ), "serve tests require at least SYSTEM_PORT1 + SYSTEM_PORT2"
     config = sidecar_config_test
-    if isinstance(config.request_payloads[0], EncoderImagePayload):
-        payloads = [
-            replace(payload, baseline_path=tmp_path / f"{payload.color}-baseline.json")
-            for payload in config.request_payloads
-        ]
-        model_path = config.model
-        baseline = replace(
-            config,
-            name=config.name + "_baseline",
-            script_name="agg.sh",
-            model=model_path,
-            health_check_worker_count=1,
-            env={**config.env, "AGG_ENGINE_ARGS": config.env["EPD_ENGINE_ARGS"]},
-            request_payloads=[
-                replace(payload, is_baseline=True) for payload in payloads
-            ],
-        )
-        with monkeypatch.context() as baseline_env:
-            baseline_env.setenv("MODEL", model_path)
-            baseline_env.setenv("DYN_NAMESPACE", f"baseline-{generate_random_suffix()}")
-            baseline_env.setenv(
-                "DYN_TEST_OUTPUT_PATH",
-                str(pathlib.Path(resolve_test_output_path(".")) / "baseline"),
-            )
-            for name in (
-                "TRTLLM_OPENENGINE_ENCODER_TRANSFER",
-                "TRTLLM_OPENENGINE_ENCODER_MODEL_REVISION",
-                "TRTLLM_OPENENGINE_ENCODER_ENDPOINT",
-            ):
-                baseline_env.delenv(name, raising=False)
-            run_serve_deployment(baseline, request, ports=dynamo_dynamic_ports)
-        config = replace(config, request_payloads=payloads)
     run_serve_deployment(config, request, ports=dynamo_dynamic_ports)
