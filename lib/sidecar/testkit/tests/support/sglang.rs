@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use dynamo_backend_common::connection::EngineTarget;
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 use dynamo_mocker::common::protocols::EngineType;
@@ -17,13 +18,13 @@ use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
-use dynamo_sglang::SglangEngine;
 use dynamo_sglang::proto::{
     self as pb, generate_stream_item::Item, sglang_service_server::SglangServiceServer,
 };
+use dynamo_sglang::{SglangEngineOptions, SglangPlugin};
 use dynamo_sglang_mocker::{MockerServerConfig, ServerMode, SglangMockerService};
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
-use dynamo_sidecar_testkit::fixtures::Outputs;
+use dynamo_sidecar_testkit::fixtures::{Connected, Outputs};
 use dynamo_sidecar_testkit::server::TestServer;
 use futures::stream::BoxStream;
 use tokio::sync::watch;
@@ -263,6 +264,34 @@ impl Fixture {
         }
     }
 
+    /// The plugin and the target that the SGLang sidecar makes from its
+    /// command line for this listener.
+    pub fn plugin_and_target(&self) -> (SglangPlugin, EngineTarget) {
+        dynamo_sglang_sidecar::plugin_and_target(self.engine_options())
+    }
+
+    /// The options that the SGLang sidecar parses from its command line for
+    /// this listener.
+    pub fn engine_options(&self) -> SglangEngineOptions {
+        let argv = vec![
+            "dynamo-sglang-sidecar".into(),
+            "--grpc-endpoint".into(),
+            self.server.endpoint(),
+            "--disaggregation-mode".into(),
+            self.config.disaggregation_mode.to_string(),
+            "--grpc-connections".into(),
+            self.config.connections.to_string(),
+            "--grpc-connect-attempt-timeout-secs".into(),
+            "1".into(),
+            "--grpc-retry-interval-secs".into(),
+            "1".into(),
+            "--grpc-startup-deadline-secs".into(),
+            "5".into(),
+        ];
+        let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        args.unwrap().engine_options()
+    }
+
     /// This listener's gRPC port.
     pub fn port(&self) -> u16 {
         self.server
@@ -281,7 +310,6 @@ impl Fixture {
 }
 
 impl SidecarFixture for Fixture {
-    type Engine = SglangEngine;
     type Protocol = Adapter;
     const GENERATE_OPENING: GenerateOpening = GenerateOpening::OnStreamPoll;
 
@@ -294,27 +322,9 @@ impl SidecarFixture for Fixture {
             .unwrap()
     }
 
-    async fn engine(&self) -> Self::Engine {
-        let argv = vec![
-            "dynamo-sglang-sidecar".into(),
-            "--grpc-endpoint".into(),
-            self.server.endpoint(),
-            "--disaggregation-mode".into(),
-            self.config.disaggregation_mode.to_string(),
-            "--grpc-connections".into(),
-            self.config.connections.to_string(),
-            "--grpc-connect-attempt-timeout-secs".into(),
-            "1".into(),
-            "--grpc-retry-interval-secs".into(),
-            "1".into(),
-            "--grpc-startup-deadline-secs".into(),
-            "5".into(),
-        ];
-        let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
-        SglangEngine::connect(args.unwrap().engine_options())
-            .await
-            .unwrap()
-            .0
+    async fn engine(&self) -> Connected {
+        let (plugin, target) = self.plugin_and_target();
+        Connected::connect(&plugin, &target).await.unwrap()
     }
 
     fn eof_error() -> BackendError {

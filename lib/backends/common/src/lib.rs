@@ -1,15 +1,29 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared runtime glue for Rust LLM backends.
+//! The engine connection interface, and the two hosts that serve an engine through it.
 //!
-//! Two-type abstraction: [`LLMEngine`] (the engine trait an author implements)
-//! and [`Worker`] (the sidecar host for one entry of an engine connection). The
-//! runner of `dynamo-sidecar-common` makes the connection and gives its entry
-//! to the `Worker`; each backend's `main.rs` calls that runner.
+//! An engine plugin connects Dynamo to an inference engine. Its crate implements the units of
+//! [`connection`]: [`EnginePlugin`] (one object for each engine type), [`EngineConnection`]
+//! (one connection to one engine) and [`Serving`] (the call of one entry). The crate root
+//! re-exports the interface, so a plugin crate imports its names from
+//! `dynamo_backend_common` or from `dynamo_backend_common::connection`.
 //!
-//! Engines work directly with [`PreprocessedRequest`] and [`LLMEngineOutput`]
-//! — the same types the rest of the Rust pipeline uses.
+//! A host calls the plugin. This crate has the two hosts:
+//!
+//! - The sidecar host: a [`Worker`] serves one entry of a connection, in a worker process
+//!   beside the engine. The runner of `dynamo-sidecar-common` makes the connection and gives
+//!   its entry to the `Worker`; the `main.rs` of each sidecar calls that runner.
+//! - The direct host ([`direct`]): the frontend dials each engine itself and serves the
+//!   entry in its own process.
+//!
+//! [`host`] has what the two hosts share: the time limits, the accept checks of a connection
+//! and the capability report. [`plugins`] is the registry of the engine types that are
+//! linked into an image. The module `testing`, behind the cargo feature of the same name, has
+//! the conformance suite of a plugin and a fake plugin for the tests of a host.
+//!
+//! A token call takes a [`PreprocessedRequest`] and gives [`LLMEngineOutput`] chunks: the
+//! same types that the rest of the Rust pipeline uses.
 //!
 //! The crate also owns the services that run in a worker next to its engine:
 //! [`admission_gate`] (one admission gate per backend worker, in front of the engine),
@@ -18,7 +32,7 @@
 //! It never depends on `dynamo-llm`, `dynamo-mocker`, or `dynamo-telemetry`;
 //! `dynamo-llm` depends on this crate.
 //!
-//! See `CLAUDE.md` in this crate for the design contract.
+//! `lib/backends/DESIGN.md` has the rules of the interface.
 
 mod adapter;
 pub mod admission_gate;
@@ -28,17 +42,13 @@ pub mod direct;
 pub mod disagg;
 pub mod engine;
 pub mod error;
-pub mod experimental;
 pub mod first_token;
 pub mod host;
 pub mod kv_publisher;
-#[doc(hidden)]
-pub mod legacy;
-pub mod metrics;
+mod metrics;
 pub mod plugins;
 mod publisher;
 mod rl;
-pub mod snapshot_publisher;
 pub mod structural_tag;
 pub mod telemetry;
 #[cfg(any(test, feature = "testing"))]
@@ -55,21 +65,26 @@ pub mod worker;
 #[path = "../../../runtime/src/test_utils.rs"]
 mod test_utils;
 pub use args::CommonArgs;
+// The connection interface, name by name: a second root item with one of these names does
+// not compile.
+pub use connection::{
+    AbortSlot, CallContext, Canary, ComponentSnapshot, ControlHandler, ControlInfo, ControlKind,
+    Controls, DEFAULT_CONNECT_TIMEOUT, Description, EngineConnection, EngineParameters,
+    EnginePlugin, EngineProviderError, EngineTarget, Entry, EntryList, EntryServing, Frame,
+    FrameHead, FrameKind, FrameReplyHead, Frames, FramesDescription, HEALTH_CHECK_KEY, HostKind,
+    ItemStream, Json, JsonHead, KvEventSource, LoadSource, LoadStream, LoraAdapter, MetricsText,
+    OnPublisherReady, Operation, Payload, PayloadKind, ReleaseRule, ReplyStream, Serving, Shapes,
+    StreamShape, TokenDescription, TokenHead, TokenInput, Tokens,
+};
 pub use disagg::DisaggregationMode;
 pub use dynamo_model_card::model_type::ModelInput;
 pub use engine::{
-    AsyncEngineContext, BootstrapInfo, CompletionUsage, ComponentSnapshot, EngineConfig,
-    FinishReason, FirstTokenNotifier, GenerateContext, GuidedDecodingOptions, HEALTH_CHECK_KEY,
-    KV_HINT_TRANSFER_CAPABILITY_KEY, KvEventPublisher, KvEventSource, KvHint, KvHintAction,
-    KvSourceLocationsPayload, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration,
-    LogProbs, Metrics, MetricsBindings, MetricsCtx, MultimodalData, MultimodalItemRef,
-    OnPublisherReady, OnSnapshotPublisherReady, OutputOptions, PrefillResult, PreprocessedRequest,
-    PromptTokensDetails, RawEngine, SamplingOptions, StopConditions, StopReason, TopLogprob,
-    TopLogprobs, chunk, usage,
+    AsyncEngineContext, BootstrapInfo, CompletionUsage, FinishReason, FirstTokenNotifier,
+    GuidedDecodingOptions, KvHint, KvHintAction, LLMEngineOutput, LLMEngineOutputExt,
+    MultimodalData, OutputOptions, PrefillResult, PreprocessedRequest, PromptTokensDetails,
+    SamplingOptions, StopConditions, StopReason, TopLogprob, chunk, usage,
 };
 pub use error::{BackendError, DynamoError, ErrorType};
-pub use legacy::EngineKind;
-pub use metrics::{ComponentGauges, EngineMetrics, LifecycleGauges};
+pub use kv_publisher::KvEventPublisher;
 pub use rl::{RlAdminBaseUrl, RlWorkerMetadata};
-pub use snapshot_publisher::SnapshotPublisher;
 pub use worker::{RuntimeConfig, Worker, WorkerConfig};

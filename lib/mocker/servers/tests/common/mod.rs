@@ -6,10 +6,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use dynamo_backend_common::connection::{KvEventSource, Serving, Tokens};
 use dynamo_backend_common::kv_publisher::{KvEventPublisher, KvEventSourceConfig};
-use dynamo_backend_common::{
-    GenerateContext, KvEventSource, LLMEngine, PreprocessedRequest, SamplingOptions, StopConditions,
-};
+use dynamo_backend_common::testing::token_call;
+use dynamo_backend_common::{PreprocessedRequest, SamplingOptions, StopConditions};
 use dynamo_kv_events::event::{KV_EVENT_SUBJECT, KvCacheEventData, RouterEvent};
 use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
 use dynamo_kv_indexer::host::{KvIndexerInterface, KvIndexerMetrics, LocalKvIndexer};
@@ -18,7 +18,7 @@ use dynamo_runtime::transports::event_plane::EventSubscriber;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use futures::StreamExt;
 
-async fn generate(engine: &impl LLMEngine, tokens: Vec<u32>) {
+async fn generate(engine: &dyn Serving<Tokens>, tokens: Vec<u32>) {
     let request = PreprocessedRequest::builder()
         .model("mocker-model".to_string())
         .token_ids(tokens)
@@ -35,17 +35,20 @@ async fn generate(engine: &impl LLMEngine, tokens: Vec<u32>) {
         .build()
         .unwrap();
     let context = dynamo_backend_common::testing::mock_context();
-    let mut output = engine
-        .generate(request, GenerateContext::new(context, None))
-        .await
-        .unwrap();
+    let mut output = token_call(engine, request, context).await.unwrap().stream;
     while let Some(output) = output.next().await {
         output.unwrap();
     }
 }
 
-pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32, evict: bool) {
-    let sources = engine.kv_event_sources().await.unwrap();
+/// `engine` is the serving object of a tokens entry, and `sources` are the KV event sources
+/// of that entry.
+pub async fn check_kv_events(
+    engine: &dyn Serving<Tokens>,
+    sources: &[KvEventSource],
+    block_size: u32,
+    evict: bool,
+) {
     assert_eq!(sources.len(), 1);
     let KvEventSource::Zmq {
         endpoint: source_endpoint,

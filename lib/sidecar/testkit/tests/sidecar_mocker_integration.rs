@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use dynamo_backend_common::connection::CallContext;
 use dynamo_backend_common::testing::mock_context;
 use dynamo_backend_common::{
-    BackendError, DisaggregationMode, DynamoError, ErrorType, FinishReason, GenerateContext,
-    LLMEngine, LLMEngineOutput, PreprocessedRequest,
+    BackendError, DisaggregationMode, DynamoError, ErrorType, FinishReason, LLMEngineOutput,
+    PreprocessedRequest,
 };
 use dynamo_frontend_protocols::worker::preprocessor::{PrefillResult, RoutingHints};
 use dynamo_sidecar_testkit::assert::{failure, terminal};
@@ -13,7 +14,7 @@ use dynamo_sidecar_testkit::control::{
     Controller, Event, OpenAction, Protocol, RequestHandle, RequestPlan, StreamAction, StreamFault,
     StreamPoint,
 };
-use dynamo_sidecar_testkit::fixtures::{Outputs, collect, request};
+use dynamo_sidecar_testkit::fixtures::{Connected, Outputs, collect, request};
 use futures::{StreamExt, poll, stream::BoxStream};
 use serde_json::json;
 
@@ -73,25 +74,20 @@ async fn checkpoint_outputs<P: Protocol>(
 
 async fn healthy<F: SidecarFixture>(
     fixture: &F,
-    engine: &F::Engine,
+    engine: &Connected,
     control: &Controller<F::Protocol>,
 ) {
     let ctx = mock_context();
     let handle = control.request(ctx.id(), RequestPlan::default());
-    let outputs = collect(
-        engine,
-        request("mocker-model", vec![11, 22, 33], 3),
-        GenerateContext::new(ctx, None),
-    )
-    .await;
+    let outputs = collect(engine, request("mocker-model", vec![11, 22, 33], 3), ctx).await;
     terminal(outputs, &handle.tokens(), 3, FinishReason::Length);
     assert_eq!(handle.tokens().len(), 3);
     bounded("healthy remote drop", handle.wait(Event::Dropped)).await;
     fixture.scheduler_idle().await;
 }
 
-async fn finish<F: SidecarFixture>(fixture: &mut F, engine: &F::Engine) {
-    bounded("sidecar cleanup", engine.cleanup()).await.unwrap();
+async fn finish<F: SidecarFixture>(fixture: &mut F, engine: &Connected) {
+    bounded("sidecar cleanup", engine.close()).await;
     fixture.shutdown().await;
 }
 
@@ -104,7 +100,7 @@ async fn streaming<F: SidecarFixture>() {
     };
     let mut fixture = F::start(control.clone(), config).await;
     let engine = fixture.engine().await;
-    let metadata = engine.start(0).await.unwrap();
+    let metadata = &engine.description;
     assert_eq!(metadata.model, "alternate-mocker");
     let req = request("request-model", vec![10, 20, 30, 40, 50], 7);
     for plan in [
@@ -120,7 +116,7 @@ async fn streaming<F: SidecarFixture>() {
     ] {
         let ctx = mock_context();
         let handle = control.request(ctx.id(), plan);
-        let outputs = collect(&engine, req.clone(), GenerateContext::new(ctx, None)).await;
+        let outputs = collect(&engine, req.clone(), ctx).await;
         let native = handle.native_request().expect("native request");
         if let Some(model) = F::native_model(&native) {
             assert_eq!(model, metadata.model);
@@ -147,7 +143,6 @@ async fn failures<F: SidecarFixture>() {
     let control = Controller::<F::Protocol>::default();
     let mut fixture = F::start(control.clone(), FixtureConfig::default()).await;
     let engine = fixture.engine().await;
-    engine.start(0).await.unwrap();
     for (plan, kind, is_injected) in [
         (
             RequestPlan {
@@ -172,7 +167,6 @@ async fn failures<F: SidecarFixture>() {
         let is_open_failure = matches!(plan.open, OpenAction::Fail);
         let handle = control.request(ctx.id(), plan);
         let req = request("mocker-model", vec![11, 22, 33], 6);
-        let ctx = GenerateContext::new(ctx, None);
         let outputs = if is_open_failure {
             // The injected open failure is UNAVAILABLE.
             let opening = bounded("failed native opening", engine.generate(req, ctx)).await;
@@ -213,18 +207,12 @@ async fn cancellation<F: SidecarFixture>() {
     let control = Controller::<F::Protocol>::default();
     let mut fixture = F::start(control.clone(), FixtureConfig::default()).await;
     let engine = fixture.engine().await;
-    engine.start(0).await.unwrap();
 
     let ctx = mock_context();
     let handle = control.request(ctx.id(), RequestPlan::default());
     ctx.stop_generating();
     terminal(
-        collect(
-            &engine,
-            request("mocker-model", vec![11, 22, 33], 3),
-            GenerateContext::new(ctx, None),
-        )
-        .await,
+        collect(&engine, request("mocker-model", vec![11, 22, 33], 3), ctx).await,
         &[],
         3,
         FinishReason::Cancelled,
@@ -241,10 +229,7 @@ async fn cancellation<F: SidecarFixture>() {
                 ..Default::default()
             },
         );
-        let opening = engine.generate(
-            request("mocker-model", vec![11, 22, 33], 3),
-            GenerateContext::new(ctx.clone(), None),
-        );
+        let opening = engine.generate(request("mocker-model", vec![11, 22, 33], 3), ctx.clone());
         tokio::pin!(opening);
         let outputs = match F::GENERATE_OPENING {
             GenerateOpening::WaitsForHeaders => {
@@ -289,17 +274,14 @@ enum Cancellation {
 
 async fn read_isolation<F: SidecarFixture>(
     fixture: &F,
-    engine: &F::Engine,
+    engine: &Connected,
     control: &Controller<F::Protocol>,
     cancellation: Cancellation,
 ) {
     let ctx_a = mock_context();
     let handle_a = control.request(ctx_a.id(), after_token_responses(2, StreamAction::Continue));
     let mut stream_a = engine
-        .generate(
-            request("mocker-model", vec![11, 22, 33], 8),
-            GenerateContext::new(ctx_a.clone(), None),
-        )
+        .generate(request("mocker-model", vec![11, 22, 33], 8), ctx_a.clone())
         .await
         .unwrap();
     let mut outputs_a = checkpoint_outputs(&mut stream_a, &handle_a).await;
@@ -308,10 +290,7 @@ async fn read_isolation<F: SidecarFixture>(
     let ctx_b = mock_context();
     let handle_b = control.request(ctx_b.id(), after_token_responses(1, StreamAction::Continue));
     let mut stream_b = engine
-        .generate(
-            request("mocker-model", vec![90, 80, 70, 60, 50], 5),
-            GenerateContext::new(ctx_b, None),
-        )
+        .generate(request("mocker-model", vec![90, 80, 70, 60, 50], 5), ctx_b)
         .await
         .unwrap();
     let mut outputs_b = checkpoint_outputs(&mut stream_b, &handle_b).await;
@@ -345,39 +324,23 @@ async fn cleanup<F: SidecarFixture>() {
     let control = Controller::<F::Protocol>::default();
     let mut fixture = F::start(control.clone(), FixtureConfig::default()).await;
     {
+        // A connection that served no call closes, two times.
         let engine = fixture.engine().await;
-        let ctx = mock_context();
-        let handle = control.request(ctx.id(), RequestPlan::default());
-        failure(
-            collect(
-                &engine,
-                request("mocker-model", vec![11, 22, 33], 3),
-                GenerateContext::new(ctx, None),
-            )
-            .await,
-            &[],
-            BackendError::EngineShutdown,
-        );
-        engine.cleanup().await.unwrap();
-        engine.cleanup().await.unwrap();
-        assert!(!handle.reached(Event::Received));
+        bounded("close with no call", engine.close()).await;
+        bounded("second close with no call", engine.close()).await;
         fixture.scheduler_idle().await;
     }
     let engine = fixture.engine().await;
-    engine.start(0).await.unwrap();
     let ctx = mock_context();
     let handle = control.request(ctx.id(), after_token_responses(1, StreamAction::Continue));
     let mut stream = engine
-        .generate(
-            request("mocker-model", vec![11, 22, 33], 6),
-            GenerateContext::new(ctx, None),
-        )
+        .generate(request("mocker-model", vec![11, 22, 33], 6), ctx)
         .await
         .unwrap();
     let mut outputs = checkpoint_outputs(&mut stream, &handle).await;
     assert!(poll!(stream.next()).is_pending());
-    engine.cleanup().await.unwrap();
-    engine.cleanup().await.unwrap();
+    engine.close().await;
+    engine.close().await;
     outputs.extend(bounded("cleanup cancellation", stream.collect::<Outputs>()).await);
     terminal(outputs, &handle.tokens(), 3, FinishReason::Cancelled);
     bounded("cleanup remote drop", handle.wait(Event::Dropped)).await;
@@ -385,12 +348,7 @@ async fn cleanup<F: SidecarFixture>() {
     let ctx = mock_context();
     let unsubmitted = control.request(ctx.id(), RequestPlan::default());
     terminal(
-        collect(
-            &engine,
-            request("mocker-model", vec![11, 22, 33], 3),
-            GenerateContext::new(ctx, None),
-        )
-        .await,
+        collect(&engine, request("mocker-model", vec![11, 22, 33], 3), ctx).await,
         &[],
         3,
         FinishReason::Cancelled,
@@ -398,7 +356,6 @@ async fn cleanup<F: SidecarFixture>() {
     assert!(!unsubmitted.reached(Event::Received));
     fixture.scheduler_idle().await;
     let recovered = fixture.engine().await;
-    recovered.start(0).await.unwrap();
     healthy(&fixture, &recovered, &control).await;
     finish(&mut fixture, &recovered).await;
 }
@@ -415,13 +372,12 @@ async fn active_work<F: WireFixture>(cancellation: Cancellation) {
     )
     .await;
     let engine = fixture.engine().await;
-    engine.start(0).await.unwrap();
     let ctx = mock_context();
     let handle = control.request(ctx.id(), after_token_responses(1, StreamAction::Continue));
     let mut stream = engine
         .generate(
             request("mocker-model", vec![11, 22, 33], 10_000),
-            GenerateContext::new(ctx.clone(), None),
+            ctx.clone(),
         )
         .await
         .unwrap();
@@ -462,14 +418,10 @@ async fn teardown_with_live_clients<F: WireFixture>() -> (Outputs, Vec<u32>) {
     )
     .await;
     let engine = fixture.engine().await;
-    engine.start(0).await.unwrap();
     let ctx = mock_context();
     let handle = control.request(ctx.id(), after_token_responses(1, StreamAction::Continue));
     let mut stream = engine
-        .generate(
-            request("mocker-model", vec![11, 22, 33], 10_000),
-            GenerateContext::new(ctx, None),
-        )
+        .generate(request("mocker-model", vec![11, 22, 33], 10_000), ctx)
         .await
         .unwrap();
     let mut outputs = checkpoint_outputs(&mut stream, &handle).await;
@@ -484,7 +436,7 @@ async fn teardown_with_live_clients<F: WireFixture>() -> (Outputs, Vec<u32>) {
         )
         .await,
     );
-    engine.cleanup().await.unwrap();
+    engine.close().await;
     (outputs, handle.tokens())
 }
 
@@ -536,7 +488,7 @@ macro_rules! enroll_baseline {
             }
 
             #[tokio::test]
-            async fn cleanup_before_start_during_read_and_after_shutdown() {
+            async fn close_with_no_call_during_read_and_after_shutdown() {
                 bounded("cleanup conformance", cleanup::<$fixture>()).await;
             }
 
@@ -572,12 +524,11 @@ async fn request_fields<F: ProcessFixture>() {
     let control = Controller::<F::Protocol>::default();
     let mut fixture = F::start(control.clone(), FixtureConfig::default()).await;
     let engine = fixture.engine().await;
-    engine.start(0).await.unwrap();
     let mut req = request("mocker-model", vec![10, 20, 30, 40, 50], 7);
     F::configure_request(&mut req);
     let ctx = mock_context();
     let handle = control.request(ctx.id(), RequestPlan::default());
-    let outputs = collect(&engine, req.clone(), GenerateContext::new(ctx, None)).await;
+    let outputs = collect(&engine, req.clone(), ctx).await;
     F::assert_stream(&handle, &req, &outputs);
     terminal(
         outputs,
@@ -594,14 +545,10 @@ async fn native_rejection<F: WireFixture>(max_tokens: u32) -> DynamoError {
     let control = Controller::<F::Protocol>::default();
     let mut fixture = F::start(control.clone(), FixtureConfig::default()).await;
     let engine = fixture.engine().await;
-    engine.start(0).await.unwrap();
     let ctx = mock_context();
     let handle = control.request(ctx.id(), RequestPlan::default());
     let opening = engine
-        .generate(
-            request("mocker-model", vec![1, 2, 3], max_tokens),
-            GenerateContext::new(ctx, None),
-        )
+        .generate(request("mocker-model", vec![1, 2, 3], max_tokens), ctx)
         .await;
     let outputs = match (F::GENERATE_OPENING, F::REJECTION) {
         (GenerateOpening::WaitsForHeaders, Rejection::Returned) => vec![Err(opening
@@ -655,7 +602,6 @@ async fn sglang_malformed_terminal_fails_then_recovers() {
         let mut fixture =
             support::sglang::Fixture::start(control.clone(), FixtureConfig::default()).await;
         let engine = fixture.engine().await;
-        engine.start(0).await.unwrap();
         let ctx = mock_context();
         let handle = control.request(ctx.id(), RequestPlan::default());
         let mut terminal = token_frame(&[], None);
@@ -667,12 +613,7 @@ async fn sglang_malformed_terminal_fails_then_recovers() {
         }
         fixture.respond(ctx.id(), vec![token_frame(&[101], None), terminal]);
         let error = failure(
-            collect(
-                &engine,
-                request("mocker-model", vec![1, 2, 3], 3),
-                GenerateContext::new(ctx, None),
-            )
-            .await,
+            collect(&engine, request("mocker-model", vec![1, 2, 3], 3), ctx).await,
             &[101],
             BackendError::Unknown,
         );
@@ -703,20 +644,19 @@ async fn sglang_abort_rpc_reports_499_and_match_flag() {
         )
         .await;
         let engine = fixture.engine().await;
-        engine.start(0).await.unwrap();
         let ctx = mock_context();
         let id = ctx.id().to_string();
         let handle = control.request(&id, after_token_responses(1, StreamAction::Continue));
-        let mut stream = engine
-            .generate(
+        let (mut stream, abort) = engine
+            .call(
                 request("mocker-model", vec![11, 22, 33], 10_000),
-                GenerateContext::new(ctx.clone(), None),
+                ctx.clone(),
             )
             .await
             .unwrap();
         let mut outputs = checkpoint_outputs(&mut stream, &handle).await;
         fixture.scheduler_active().await;
-        engine.abort(ctx.clone()).await;
+        abort.run().await;
         fixture.wait_aborts(1).await;
         let rid = sglang_fixture::rid(&handle.native_request().unwrap()).to_string();
         assert_eq!(fixture.aborts(), [(rid, true)]);
@@ -728,7 +668,7 @@ async fn sglang_abort_rpc_reports_499_and_match_flag() {
         fixture.scheduler_idle().await;
 
         // A finished request is not running, so there is nothing to abort.
-        engine.abort(ctx).await;
+        abort.run().await;
         assert_eq!(fixture.aborts().len(), 1);
         healthy(&fixture, &engine, &control).await;
         finish(&mut fixture, &engine).await;
@@ -751,13 +691,12 @@ async fn sglang_abort_after_cancelled_stream_ends_reaches_its_dispatch() {
         )
         .await;
         let engine = fixture.engine().await;
-        engine.start(0).await.unwrap();
         let ctx = mock_context();
         let handle = control.request(ctx.id(), after_token_responses(1, StreamAction::Continue));
-        let mut stream = engine
-            .generate(
+        let (mut stream, abort) = engine
+            .call(
                 request("mocker-model", vec![11, 22, 33], 10_000),
-                GenerateContext::new(ctx.clone(), None),
+                ctx.clone(),
             )
             .await
             .unwrap();
@@ -765,12 +704,12 @@ async fn sglang_abort_after_cancelled_stream_ends_reaches_its_dispatch() {
         ctx.stop_generating();
         outputs.extend(bounded("cancelled stream", stream.by_ref().collect::<Outputs>()).await);
         terminal(outputs, &handle.tokens(), 3, FinishReason::Cancelled);
-        engine.abort(ctx.clone()).await;
+        abort.run().await;
         fixture.wait_aborts(1).await;
         let rid = sglang_fixture::rid(&handle.native_request().unwrap()).to_string();
         assert_eq!(fixture.aborts()[0].0, rid);
         drop(stream);
-        engine.abort(ctx).await;
+        abort.run().await;
         assert_eq!(fixture.aborts().len(), 1);
         bounded("cancelled RPC released", handle.wait(Event::Dropped)).await;
         fixture.scheduler_idle().await;
@@ -808,12 +747,9 @@ async fn sglang_node_sidecar_aborts_on_the_owning_listener() {
             dp_rank: Some(1),
             ..Default::default()
         });
-        let mut stream = engine
-            .generate(req, GenerateContext::new(ctx.clone(), None))
-            .await
-            .unwrap();
+        let (mut stream, abort) = engine.call(req, ctx).await.unwrap();
         let mut outputs = checkpoint_outputs(&mut stream, &handle).await;
-        engine.abort(ctx).await;
+        abort.run().await;
         node[1].wait_aborts(1).await;
         let rid = sglang_fixture::rid(&handle.native_request().unwrap()).to_string();
         assert_eq!(node[1].aborts(), [(rid, true)]);
@@ -834,10 +770,7 @@ async fn sglang_node_sidecar_aborts_on_the_owning_listener() {
             dp_rank: Some(1),
             ..Default::default()
         });
-        let mut stream = engine
-            .generate(req, GenerateContext::new(ctx.clone(), None))
-            .await
-            .unwrap();
+        let mut stream = engine.generate(req, ctx.clone()).await.unwrap();
         http_checkpoint(&mut stream, &target).await;
         let native_id = target.native_request().unwrap()["rid"]
             .as_str()
@@ -852,7 +785,7 @@ async fn sglang_node_sidecar_aborts_on_the_owning_listener() {
         for listener in &node {
             listener.scheduler_idle().await;
         }
-        bounded("sidecar cleanup", engine.cleanup()).await.unwrap();
+        bounded("sidecar cleanup", engine.close()).await;
         for listener in &mut node {
             listener.shutdown().await;
         }
@@ -943,10 +876,10 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
             "3".to_string(),
         ];
         let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
-        let (engine, _) = dynamo_sglang::SglangEngine::connect(args.unwrap().engine_options())
-            .await
-            .unwrap();
-        let config = engine.start(0).await.unwrap();
+        let (plugin, target) =
+            dynamo_sglang_sidecar::plugin_and_target(args.unwrap().engine_options());
+        let engine = Connected::connect(&plugin, &target).await.unwrap();
+        let config = &engine.description;
         assert!(!config.runtime_data.contains_key("sglang_generate"));
         assert_eq!(
             config.runtime_data.get("sglang_worker_group_id"),
@@ -955,7 +888,7 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
 
         healthy(&fixture, &engine, &control).await;
         let error = engine
-            .generate(http_request(), GenerateContext::new(mock_context(), None))
+            .generate(http_request(), mock_context())
             .await
             .err()
             .expect("a native request must fail without a ready HTTP endpoint");
@@ -975,11 +908,10 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
     .await;
 }
 
-async fn start_http_engine(fixture: &sglang_fixture::Fixture) -> dynamo_sglang::SglangEngine {
+async fn start_http_engine(fixture: &sglang_fixture::Fixture) -> Connected {
     let engine = fixture.engine().await;
-    let config = engine.start(0).await.unwrap();
     assert_eq!(
-        config.runtime_data.get("sglang_generate"),
+        engine.description.runtime_data.get("sglang_generate"),
         Some(&json!(true))
     );
     engine
@@ -1038,13 +970,16 @@ async fn sglang_stalled_server_info_does_not_hold_up_startup() {
                 .unwrap();
         let mut options = dynamo_sglang::SglangEngineOptions::new(endpoint);
         options.transport.startup_deadline = Duration::from_secs(startup_secs);
-        let (engine, _) = dynamo_sglang::SglangEngine::connect(options).await.unwrap();
-        let config = tokio::time::timeout(Duration::from_secs(wait_secs), engine.start(0))
-            .await
-            .expect("a stalled server-info probe must not consume the full startup deadline")
-            .unwrap();
+        let (plugin, target) = dynamo_sglang_sidecar::plugin_and_target(options);
+        let engine = tokio::time::timeout(
+            Duration::from_secs(wait_secs),
+            Connected::connect(&plugin, &target),
+        )
+        .await
+        .expect("a stalled server-info probe must not consume the full startup deadline")
+        .unwrap();
         assert_eq!(
-            config.runtime_data.get("sglang_generate"),
+            engine.description.runtime_data.get("sglang_generate"),
             Some(&json!(true))
         );
         healthy(&fixture, &engine, &control).await;
@@ -1069,8 +1004,11 @@ async fn sglang_route_to_encoder_refuses_an_engine_that_is_not_language_only() {
                 .unwrap();
         let mut options = dynamo_sglang::SglangEngineOptions::new(endpoint);
         options.worker.route_to_encoder = true;
-        let (engine, _) = dynamo_sglang::SglangEngine::connect(options).await.unwrap();
-        let error = engine.start(0).await.unwrap_err();
+        let (plugin, target) = dynamo_sglang_sidecar::plugin_and_target(options);
+        let error = Connected::connect(&plugin, &target)
+            .await
+            .err()
+            .expect("connect must refuse an engine that takes no encoder handoff");
         assert_eq!(
             error.error_type(),
             ErrorType::Backend(BackendError::InvalidArgument)
@@ -1079,7 +1017,7 @@ async fn sglang_route_to_encoder_refuses_an_engine_that_is_not_language_only() {
             error.to_string().contains("--route-to-encoder requires"),
             "{error}"
         );
-        finish(&mut fixture, &engine).await;
+        fixture.shutdown().await;
     })
     .await;
 }
@@ -1108,7 +1046,7 @@ async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
                     },
                 );
                 let mut stream = engine
-                    .generate(http_request(), GenerateContext::new(ctx.clone(), None))
+                    .generate(http_request(), ctx.clone())
                     .await
                     .unwrap();
                 let mut outputs = if is_before_headers {
@@ -1131,7 +1069,7 @@ async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
                     after_token_responses(1, StreamAction::Continue),
                 );
                 let mut survivor_stream = engine
-                    .generate(http_request(), GenerateContext::new(survivor_ctx, None))
+                    .generate(http_request(), survivor_ctx)
                     .await
                     .unwrap();
                 let mut survivor_outputs = http_checkpoint(&mut survivor_stream, &survivor).await;
@@ -1157,7 +1095,7 @@ async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
                 let ctx = mock_context();
                 let id = ctx.id().to_string();
                 assert_http_completed(
-                    collect(&engine, http_request(), GenerateContext::new(ctx, None)).await,
+                    collect(&engine, http_request(), ctx).await,
                     &id,
                 );
                 assert_eq!(http.aborted_requests(), aborted);
@@ -1212,8 +1150,8 @@ async fn sglang_http_decode_cancellation_waits_for_transfer() {
                     prompt_tokens_details: None,
                 });
                 let (first_token_tx, first_token) = tokio::sync::watch::channel(false);
-                let mut stream = engine
-                    .generate(req, GenerateContext::new(ctx.clone(), Some(first_token_tx)))
+                let (mut stream, _) = engine
+                    .call_with_context(req, CallContext::new(ctx.clone(), Some(first_token_tx)))
                     .await
                     .unwrap();
                 tokio::select! {
@@ -1286,7 +1224,6 @@ async fn sglang_visible_stop_tokens_preserve_tool_delimiters() {
         let mut fixture =
             sglang_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
         let engine = fixture.engine().await;
-        engine.start(0).await.unwrap();
         let ctx = mock_context();
         let handle = control.request(ctx.id(), RequestPlan::default());
         fixture.respond(
@@ -1303,7 +1240,7 @@ async fn sglang_visible_stop_tokens_preserve_tool_delimiters() {
         let mut req = request("mocker-model", vec![11, 22, 33], 1);
         req.stop_conditions.stop_token_ids_visible = Some(vec![42]);
         req.stop_conditions.stop_token_ids_hidden = Some(vec![2]);
-        let outputs = collect(&engine, req, GenerateContext::new(ctx, None)).await;
+        let outputs = collect(&engine, req, ctx).await;
         assert!(
             outputs
                 .iter()
@@ -1323,16 +1260,15 @@ async fn sglang_visible_stop_tokens_preserve_tool_delimiters() {
     .await;
 }
 
-/// SGLang's Rust server has no state stream, so the sidecar polls
-/// GetModelInfo: `healthy=false` does not resolve `engine_lost`, but a server
-/// that stops answering does.
+/// SGLang's Rust server has no state stream, so the connection polls
+/// GetModelInfo: `healthy=false` does not resolve `lost`, but a server that
+/// stops answering does.
 #[tokio::test]
 async fn sglang_engine_lost_when_model_info_polls_fail() {
     let mut fixture =
         sglang_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
     let engine = fixture.engine().await;
-    engine.start(0).await.unwrap();
-    let lost = engine.engine_lost();
+    let lost = engine.lost();
     tokio::pin!(lost);
     fixture.set_health(Some(false));
     tokio::time::timeout(std::time::Duration::from_millis(1_500), &mut lost)
@@ -1359,9 +1295,8 @@ async fn sglang_node_engine_lost_names_the_lost_listener() {
     )
     .await;
     let engine = node[0].engine().await;
-    engine.start(0).await.unwrap();
     node[1].shutdown().await;
-    let error = bounded("engine lost after listener shutdown", engine.engine_lost()).await;
+    let error = bounded("engine lost after listener shutdown", engine.lost()).await;
     assert_eq!(
         error.error_type(),
         dynamo_backend_common::ErrorType::Backend(BackendError::EngineShutdown)

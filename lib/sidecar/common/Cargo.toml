@@ -31,7 +31,6 @@ tikv-jemallocator = { version = "0.6", default-features = false, optional = true
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 
 async-trait = { workspace = true }
-serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }

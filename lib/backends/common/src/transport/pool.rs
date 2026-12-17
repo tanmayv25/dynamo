@@ -115,7 +115,7 @@ pub struct GrpcChannelPool {
 impl GrpcChannelPool {
     /// `bootstrap`: true for synchronous constructors that run before logging
     /// initialization and need retry warnings on stderr. Deferred launcher
-    /// discovery and `LLMEngine::start` pass false to use tracing.
+    /// discovery and `connect` of a plugin pass false to use tracing.
     ///
     /// A `unix://` endpoint is retried like a TCP one, because its socket may
     /// not exist until the engine has started, and each of its channels

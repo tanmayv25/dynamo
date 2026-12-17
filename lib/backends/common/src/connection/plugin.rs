@@ -56,6 +56,9 @@ pub trait EnginePlugin: Send + Sync + 'static {
     /// calls [`EngineParameters::expect_none`] here. A plugin that reads its parameters in
     /// `connect` ([`EngineTarget::parameters_as`]) reads them here too, so that a wrong
     /// parameter stops the start of the host and is not an error of each `connect`.
+    ///
+    /// It gets the parameters only. A check that also reads the worker settings of the target
+    /// (the role, for example) is made in `connect`, with the class invalid argument.
     fn validate(&self, _parameters: &EngineParameters) -> Result<(), EngineProviderError> {
         Ok(())
     }

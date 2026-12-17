@@ -3,12 +3,12 @@
 
 //! Dynamo SGLang sidecar.
 //!
-//! Hosts [`dynamo_sglang::SglangEngine`] in a Dynamo worker beside an
-//! out-of-process SGLang engine: it parses the sidecar's command line into
-//! [`dynamo_sglang::SglangEngineOptions`], and gives the shared sidecar runner
-//! a plugin over the `sglang` plugin's factory, with those settings as its
-//! parameters. The runner starts probes and connects the runtime, then calls
-//! `connect` of the plugin, which builds and starts the engine.
+//! Hosts a connection of [`dynamo_sglang::SglangPlugin`] in a Dynamo worker
+//! beside an out-of-process SGLang engine: it parses the sidecar's command
+//! line into [`dynamo_sglang::SglangEngineOptions`], and gives the shared
+//! sidecar runner the plugin, with those settings as its parameters, and the
+//! target of the engine. The runner starts probes and connects the runtime,
+//! then calls `connect` of the plugin.
 //!
 //! With `--disaggregation-mode encode` the sidecar instead fronts SGLang's
 //! native HTTP encoder (`--encoder-only`) as a Dynamo encode worker, and
@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use clap::{CommandFactory, FromArgMatches};
 use dynamo_backend_common::connection::{EngineTarget, HostKind};
-use dynamo_backend_common::legacy::LegacyPlugin;
 use dynamo_sglang::plugin::{self, SglangParameters};
+use dynamo_sglang::{SglangEngineOptions, SglangPlugin};
 use dynamo_sidecar_common::SidecarStartupError;
 
 use args::Args;
@@ -43,6 +43,15 @@ fn parse_args(argv: Vec<String>, injected_endpoint: Option<String>) -> clap::err
     Args::from_arg_matches(&command.try_get_matches_from(argv)?)
 }
 
+/// The plugin and the target that connect the sidecar to the engine of
+/// `options`. The plugin carries every setting of the command line; the target
+/// carries the engine's address and the worker settings.
+pub fn plugin_and_target(options: SglangEngineOptions) -> (SglangPlugin, EngineTarget) {
+    let plugin = SglangPlugin::with_parameters(SglangParameters::from_options(&options));
+    let target = EngineTarget::new(options.endpoint.as_str(), HostKind::Sidecar, options.worker);
+    (plugin, target)
+}
+
 /// Parse and run the sidecar for both the Python launcher and Rust executable.
 /// Startup errors retain their type so callers can preserve CLI exit codes and
 /// distinguish invalid configuration from runtime failures.
@@ -51,12 +60,9 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
         .map_err(SidecarStartupError::from)?;
     let options = args.engine_options();
     options.validate().map_err(SidecarStartupError::from)?;
-    let factory = plugin::engine_factory(SglangParameters::from_options(&options));
-    // The same hosts as the `sglang` engine type: one factory builds for the two.
-    let plugin = LegacyPlugin::new([HostKind::Direct, HostKind::Sidecar], factory);
     let runtime = options.worker.runtime.clone();
     let startup_deadline = options.transport.startup_deadline;
-    let target = EngineTarget::new(options.endpoint.as_str(), HostKind::Sidecar, options.worker);
+    let (plugin, target) = plugin_and_target(options);
     dynamo_sidecar_common::run(
         Arc::new(plugin),
         plugin::ENGINE_TYPE,
@@ -68,6 +74,8 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use dynamo_backend_common::connection::EnginePlugin;
+
     use super::*;
 
     #[test]
@@ -76,6 +84,27 @@ mod tests {
         let error = error.downcast::<SidecarStartupError>().unwrap();
         assert!(matches!(error, SidecarStartupError::Cli(error)
             if error.kind() == clap::error::ErrorKind::DisplayHelp));
+    }
+
+    /// The runner checks the parameters before the first `connect`, with no worker settings.
+    /// The plugin of an encode sidecar has the encoder options, and the role is in the target.
+    #[test]
+    fn the_runner_takes_the_parameters_of_an_encode_sidecar() {
+        let argv = [
+            "sidecar",
+            "--grpc-endpoint",
+            "encoder.example:30002",
+            "--disaggregation-mode",
+            "encode",
+            "--encoder-model-path",
+            "native-model",
+        ];
+        let argv = argv.iter().map(|arg| arg.to_string()).collect();
+        let options = parse_args(argv, None).unwrap().engine_options();
+        options.validate().unwrap();
+        let (plugin, target) = plugin_and_target(options);
+        assert!(target.worker.disaggregation_mode.is_encode());
+        plugin.validate(&target.parameters).unwrap();
     }
 
     #[test]

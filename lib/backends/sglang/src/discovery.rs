@@ -351,9 +351,9 @@ fn hicache_native_offloading_capacity(
     hicache_offloading_capacity(device_tokens, policy, host_tokens)
 }
 
-/// This listener's KV-event publishers, validated now and resolved against
-/// the registration at start. Its own DP rank is checked with the node's
-/// listener table.
+/// This listener's KV-event publishers, validated now and checked against
+/// the description later in the same `connect` (`discover_kv_event_sources`).
+/// Its own DP rank is checked with the node's listener table.
 fn kv_events(deployment: &pb::DeploymentInfo) -> Result<NodeMetadata, DynamoError> {
     let metadata = NodeMetadata::new(
         deployment.node_rank,

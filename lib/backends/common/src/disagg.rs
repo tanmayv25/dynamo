@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Disaggregated-serving mode for unified backends.
+//! Disaggregated-serving mode of a worker.
 //!
 //! [`DisaggregationMode`] is metadata carried on [`crate::WorkerConfig`]. The
 //! [`crate::Worker`] consumes it for two registration-time decisions (the
 //! `worker_type` / `ModelType` pair to register with, and whether the model
-//! advertises a local KV indexer). Engines consult it to switch their per-mode
+//! advertises a local KV indexer). A plugin consults it to switch its per-mode
 //! protocol divergence (KV-transfer config, bootstrap handshake,
-//! `disaggregated_params` codec) inside `generate` and `drain`.
+//! `disaggregated_params` codec) inside the calls that it serves.
 
 use std::fmt;
 use std::str::FromStr;

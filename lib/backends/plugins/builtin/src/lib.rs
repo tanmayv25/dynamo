@@ -34,9 +34,8 @@ pub fn engine_plugin_registry() -> &'static EnginePluginRegistry {
 /// Register the engine types Dynamo ships for a host that resolves them by name. A later catalog
 /// that reuses one of these names fails registration rather than replacing it.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
-    // The SGLang crate registers a provider of its engine factory. The registry holds the
-    // plugin that the bridge of `dynamo-backend-common` makes from it
-    // (`EnginePluginRegistry::register_legacy`).
+    // The registry holds the plugin object of the SGLang crate, which takes the parameters of
+    // each target.
     dynamo_sglang::plugin::register(registry)?;
     Ok(())
 }

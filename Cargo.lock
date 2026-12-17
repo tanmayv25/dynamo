@@ -4069,7 +4069,6 @@ dependencies = [
  "clap",
  "dynamo-backend-common",
  "dynamo-runtime",
- "serial_test",
  "temp-env",
  "tikv-jemallocator",
  "tokio",

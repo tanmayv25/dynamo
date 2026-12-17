@@ -5,20 +5,21 @@ use tonic_v14 as tonic;
 
 use std::sync::Arc;
 
+use dynamo_backend_common::connection::ReleaseRule;
 use dynamo_backend_common::{
-    AsyncEngineContext, BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext,
-    LLMEngine, MultimodalData, OutputOptions, PrefillResult, PreprocessedRequest, SamplingOptions,
-    StopConditions,
+    AsyncEngineContext, BackendError, DisaggregationMode, ErrorType, FinishReason, MultimodalData,
+    OutputOptions, PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
 };
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
 use dynamo_model_card::local_model::runtime_config::{
     GENERATE_ENGINE_INFO_RUNTIME_KEY, SGLANG_GENERATE_CAPABILITY,
 };
 use dynamo_sglang::{
-    GrpcEndpoint, GrpcTransportConfig, SglangEngine, SglangEngineOptions,
+    GrpcEndpoint, GrpcTransportConfig, SglangEngineOptions,
     proto::sglang_service_server::SglangServiceServer,
 };
 use dynamo_sglang_mocker::{MockerServerConfig, ServerMode, SglangMockerService};
+use dynamo_sidecar_testkit::fixtures::Connected;
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -100,12 +101,18 @@ fn options(endpoint: &str) -> SglangEngineOptions {
     options
 }
 
-async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> SglangEngine {
+/// The connection that the SGLang sidecar makes from `options`, with its one entry.
+async fn connect(options: SglangEngineOptions) -> Connected {
+    let (plugin, target) = dynamo_sglang_sidecar::plugin_and_target(options);
+    Connected::connect(&plugin, &target).await.unwrap()
+}
+
+async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> Connected {
     let mut options = options(endpoint);
     if mode.is_prefill() {
         options.bootstrap_host = Some("127.0.0.1".to_string());
     }
-    SglangEngine::connect(options).await.unwrap().0
+    connect(options).await
 }
 
 fn request(max_tokens: u32) -> PreprocessedRequest {
@@ -131,7 +138,7 @@ fn request(max_tokens: u32) -> PreprocessedRequest {
 }
 
 async fn collect(
-    engine: &SglangEngine,
+    engine: &Connected,
     request: PreprocessedRequest,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
     collect_with_context(
@@ -143,12 +150,12 @@ async fn collect(
 }
 
 async fn collect_with_context(
-    engine: &SglangEngine,
+    engine: &Connected,
     request: PreprocessedRequest,
     context: Arc<dyn AsyncEngineContext>,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
     engine
-        .generate(request, GenerateContext::new(context, None))
+        .generate(request, context)
         .await
         .unwrap()
         .map(|item| item.unwrap())
@@ -160,8 +167,7 @@ async fn collect_with_context(
 async fn sidecar_streams_incremental_mocker_tokens_logprobs_and_usage() {
     let server = RunningServer::start(ServerMode::Aggregated, fast_engine_args()).await;
     let engine = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
-    let config = engine.start(0).await.unwrap();
-    let registration = config.llm.unwrap();
+    let registration = engine.description.tokens.clone().unwrap();
     assert_eq!(registration.context_length, Some(32_768));
     assert_eq!(registration.kv_cache_block_size, Some(4));
     assert_eq!(registration.total_kv_blocks, Some(4_096));
@@ -205,8 +211,6 @@ async fn prefill_handoff_round_trips_through_a_decode_server() {
     let decode_server = RunningServer::start(ServerMode::Decode, fast_engine_args()).await;
     let prefill = sidecar(&prefill_server.endpoint, DisaggregationMode::Prefill).await;
     let decode = sidecar(&decode_server.endpoint, DisaggregationMode::Decode).await;
-    prefill.start(0).await.unwrap();
-    decode.start(1).await.unwrap();
 
     let prefill_outputs = collect(&prefill, request(3)).await;
     assert_eq!(prefill_outputs.len(), 2);
@@ -242,21 +246,14 @@ async fn sidecar_abort_releases_mocker_work() {
     args.speedup_ratio = 0.1;
     let server = RunningServer::start(ServerMode::Aggregated, args).await;
     let engine = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
-    engine.start(0).await.unwrap();
 
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let context = dynamo_backend_common::testing::mock_context();
-        let mut stream = engine
-            .generate(
-                request(10_000),
-                GenerateContext::new(Arc::clone(&context), None),
-            )
-            .await
-            .unwrap();
+        let (mut stream, abort) = engine.call(request(10_000), context).await.unwrap();
         let first = stream.next().await.unwrap().unwrap();
         assert!(!first.token_ids.is_empty());
         assert!(first.finish_reason.is_none());
-        engine.abort(Arc::clone(&context)).await;
+        abort.run().await;
         let outputs = stream.collect::<Vec<_>>().await;
         let (terminal, preceding) = outputs.split_last().expect("Abort must return an error");
         assert!(
@@ -292,11 +289,73 @@ async fn sidecar_abort_releases_mocker_work() {
     .expect("Abort should cancel scheduler work and permit another request");
 }
 
+/// Wait until the Mocker server runs `count` generations.
+async fn active_requests(server: &RunningServer, count: usize) {
+    dynamo_sidecar_testkit::bounded("the generations of the Mocker server", async {
+        while server.service.active_request_count() != count {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// Two calls with one request id, as a request and its retry are, have a dispatch each. The
+/// abort of a call finds the dispatch by the address of the context of the call, not by the
+/// id: it ends the generation of its own call, and the other call runs on.
+#[tokio::test]
+async fn the_abort_of_a_call_reaches_its_own_generation_among_calls_with_one_request_id() {
+    use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
+
+    let mut args = fast_engine_args();
+    args.speedup_ratio = 0.1;
+    let server = RunningServer::start(ServerMode::Aggregated, args).await;
+    let engine = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
+
+    dynamo_sidecar_testkit::bounded("the abort of one of two calls with one id", async {
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            let context = Context::with_id_and_metadata(
+                (),
+                "one-request-id".to_string(),
+                std::collections::BTreeMap::new(),
+            )
+            .context();
+            let (mut stream, abort) = engine.call(request(10_000), context).await.unwrap();
+            // Before the first poll of the stream.
+            assert!(abort.is_set());
+            let first = stream.next().await.unwrap().unwrap();
+            assert!(first.finish_reason.is_none());
+            calls.push((stream, abort));
+        }
+        active_requests(&server, 2).await;
+        let (mut other, other_abort) = calls.pop().unwrap();
+        let (aborted, abort) = calls.pop().unwrap();
+
+        abort.run().await;
+        let outputs = aborted.collect::<Vec<_>>().await;
+        assert_eq!(
+            outputs.last().unwrap().as_ref().unwrap_err().error_type(),
+            ErrorType::Backend(BackendError::Cancelled)
+        );
+        active_requests(&server, 1).await;
+        let next = other.next().await.unwrap().unwrap();
+        assert!(next.finish_reason.is_none());
+
+        other_abort.run().await;
+        let outputs = other.collect::<Vec<_>>().await;
+        assert_eq!(
+            outputs.last().unwrap().as_ref().unwrap_err().error_type(),
+            ErrorType::Backend(BackendError::Cancelled)
+        );
+        active_requests(&server, 0).await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn request_cancellation_is_isolated_and_shutdown_reaches_grpc_streams() {
     let server = RunningServer::start(ServerMode::Aggregated, fast_engine_args()).await;
     let engine = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
-    engine.start(0).await.unwrap();
 
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let first_context = dynamo_backend_common::testing::mock_context();
@@ -305,10 +364,7 @@ async fn request_cancellation_is_isolated_and_shutdown_reaches_grpc_streams() {
             first_context.clone(),
             dynamo_backend_common::testing::mock_context(),
         ] {
-            let mut stream = engine
-                .generate(request(64), GenerateContext::new(context, None))
-                .await
-                .unwrap();
+            let mut stream = engine.generate(request(64), context).await.unwrap();
             let first = stream.next().await.unwrap().unwrap();
             assert!(!first.token_ids.is_empty());
             assert!(first.finish_reason.is_none());
@@ -326,7 +382,7 @@ async fn request_cancellation_is_isolated_and_shutdown_reaches_grpc_streams() {
             assert!(next.finish_reason.is_none());
         }
 
-        engine.cleanup().await.unwrap();
+        engine.close().await;
         for stream in &mut streams[1..] {
             assert_eq!(
                 stream.next().await.unwrap().unwrap().finish_reason,
@@ -407,13 +463,11 @@ impl FakeEncoder {
 
 /// What the engine refuses `request` with before SGLang sees it.
 async fn refusal(
-    engine: &SglangEngine,
+    engine: &Connected,
     request: PreprocessedRequest,
     context: &Arc<dyn AsyncEngineContext>,
 ) -> ErrorType {
-    let refused = engine
-        .generate(request, GenerateContext::new(Arc::clone(context), None))
-        .await;
+    let refused = engine.generate(request, Arc::clone(context)).await;
     match refused {
         Ok(_) => panic!("the request must be refused"),
         Err(error) => error.error_type(),
@@ -440,17 +494,23 @@ async fn encode_then_generate() {
     let mut encode_options = options(&encoder.address);
     encode_options.worker.disaggregation_mode = DisaggregationMode::Encode;
     encode_options.encoder.model_path = Some("mocker-model".into());
-    let (encode_worker, config) = SglangEngine::connect(encode_options).await.unwrap();
+    let encode_worker = connect(encode_options).await;
+    let config = &encode_worker.description.worker;
     assert_eq!(config.component, "encode");
     assert_eq!(config.model_name, "mocker-model");
-    assert_eq!(encode_worker.start(0).await.unwrap().model, "mocker-model");
-    assert!(encode_worker.kv_event_sources().await.unwrap().is_empty());
+    assert_eq!(encode_worker.description.model, "mocker-model");
+    assert!(encode_worker.kv_events.is_empty());
+    // The host passes the release of an encoder result through a full admission gate.
+    assert_eq!(
+        encode_worker.description.release,
+        ReleaseRule::EncoderResult
+    );
 
     let mut language_options = options(&server.endpoint);
     language_options.worker.route_to_encoder = true;
-    let (language, config) = SglangEngine::connect(language_options).await.unwrap();
-    assert!(config.route_to_encoder);
-    let advertised = language.start(1).await.unwrap().runtime_data;
+    let language = connect(language_options).await;
+    assert!(language.description.worker.route_to_encoder);
+    let advertised = &language.description.runtime_data;
     assert_eq!(advertised["requires_encoder_result"], true);
 
     let mut media = request(3);
@@ -524,8 +584,34 @@ async fn encode_then_generate() {
     assert_eq!(tokens, expected);
     assert_eq!(server.service.active_request_count(), 0);
 
-    encode_worker.cleanup().await.unwrap();
-    language.cleanup().await.unwrap();
+    encode_worker.close().await;
+    language.close().await;
+}
+
+/// The conformance suite of a plugin, for a language entry against the Mocker server and for
+/// an encode entry against the fake native encoder.
+#[tokio::test]
+async fn the_plugin_passes_the_conformance_suite_for_tokens_and_for_encode() {
+    use dynamo_backend_common::testing::{ConformanceMode, run_plugin_conformance};
+
+    dynamo_sidecar_testkit::bounded("the conformance suite", async {
+        let server = RunningServer::start(ServerMode::Aggregated, fast_engine_args()).await;
+        let (plugin, target) = dynamo_sglang_sidecar::plugin_and_target(options(&server.endpoint));
+        run_plugin_conformance(&plugin, &target, ConformanceMode::Token)
+            .await
+            .expect("the token mode");
+        assert_eq!(server.service.active_request_count(), 0);
+
+        let encoder = FakeEncoder::start().await;
+        let mut encode_options = options(&encoder.address);
+        encode_options.worker.disaggregation_mode = DisaggregationMode::Encode;
+        encode_options.encoder.model_path = Some("mocker-model".into());
+        let (plugin, target) = dynamo_sglang_sidecar::plugin_and_target(encode_options);
+        run_plugin_conformance(&plugin, &target, ConformanceMode::Encode)
+            .await
+            .expect("the encode mode");
+    })
+    .await;
 }
 
 #[path = "../../../mocker/servers/tests/common/mod.rs"]
@@ -539,9 +625,8 @@ async fn sidecar_relays_stored_and_evicted_blocks() {
     let block_size = u32::try_from(args.block_size).unwrap();
     let server = RunningServer::start(ServerMode::Aggregated, args).await;
     let engine = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
-    engine.start(0).await.unwrap();
-    common::check_kv_events(&engine, block_size, true).await;
-    engine.cleanup().await.unwrap();
+    common::check_kv_events(engine.serving(), &engine.kv_events, block_size, true).await;
+    engine.close().await;
 }
 
 #[path = "../../../mocker/servers/tests/common/parity.rs"]
@@ -575,9 +660,9 @@ async fn server_info(endpoint: &str) -> (String, serde_json::Value) {
 async fn parity_with_live_engine() {
     let live = parity::LiveEngine::from_env();
     let engine = sidecar(&live.endpoint, DisaggregationMode::Aggregated).await;
-    let config = engine.start(0).await.unwrap();
-    let args = MockerConfig::from_value(parity::mocker_engine_args("sglang", &config)).unwrap();
-    let llm = config.llm.clone().unwrap();
+    let config = &engine.description;
+    let args = MockerConfig::from_value(parity::mocker_engine_args("sglang", config)).unwrap();
+    let llm = config.tokens.clone().unwrap();
     let context_length = llm.context_length.unwrap();
     let block_size = llm.kv_cache_block_size.unwrap();
     let server = RunningServer::start_with(
@@ -589,39 +674,39 @@ async fn parity_with_live_engine() {
     )
     .await;
     let mocker = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
-    let mocker_config = mocker.start(0).await.unwrap();
+    let mocker_config = &mocker.description;
 
     let (mocker_version, mocker_info) = server_info(&server.endpoint).await;
     let (live_version, live_info) = server_info(&live.endpoint).await;
     assert_eq!(mocker_info, live_info);
     // The mocker serves gRPC only; real SGLang also offers native HTTP generation.
-    let mut engine_registration = parity::registration(&config);
+    let mut engine_registration = parity::registration(config);
     engine_registration["runtime_data"]
         .as_array_mut()
         .unwrap()
         .retain(|key| key != SGLANG_GENERATE_CAPABILITY && key != GENERATE_ENGINE_INFO_RUNTIME_KEY);
-    assert_eq!(parity::registration(&mocker_config), engine_registration);
+    assert_eq!(parity::registration(mocker_config), engine_registration);
     parity::assert_same(
         &parity::aggregated(
-            &parity::served(&config),
-            &engine,
+            &parity::served(config),
+            engine.serving(),
             context_length,
             block_size,
         )
         .await,
         &parity::aggregated(
-            &parity::served(&mocker_config),
-            &mocker,
+            &parity::served(mocker_config),
+            mocker.serving(),
             context_length,
             block_size,
         )
         .await,
     );
     for backend in [&engine, &mocker] {
-        common::check_kv_events(backend, block_size, false).await;
+        common::check_kv_events(backend.serving(), &backend.kv_events, block_size, false).await;
     }
-    engine.cleanup().await.unwrap();
-    mocker.cleanup().await.unwrap();
+    engine.close().await;
+    mocker.close().await;
     assert_eq!(mocker_version, live_version);
     live.assert_version(dynamo_sglang_mocker::ENGINE_VERSION);
 }

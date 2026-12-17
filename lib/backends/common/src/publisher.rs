@@ -13,7 +13,7 @@ use std::sync::Arc;
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::protocols::EndpointId;
 
-use crate::engine::KvEventSource;
+use crate::connection::KvEventSource;
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::first_token::FirstTokenSource;
 use crate::kv_publisher::{KvEventPublisher, KvEventSourceConfig};

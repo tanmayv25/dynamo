@@ -165,17 +165,30 @@ impl NodeMetadata {
     }
 }
 
+/// The lookup of the rendezvous address did not end before the deadline of `connect`. It says
+/// nothing about the settings: a later `connect` can get the answer. Each other error of the
+/// worker group is a wrong setting.
+#[derive(Debug)]
+pub(crate) struct RendezvousTimeout(&'static str);
+
+impl std::fmt::Display for RendezvousTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for RendezvousTimeout {}
+
 // getaddrinfo cannot be cancelled. Keep it off Tokio's workers and blocking
-// pool so dropping startup or shutting down the runtime never waits for DNS.
-// Each startup performs one lookup; an abandoned thread exits when DNS returns.
+// pool so dropping `connect` or shutting down the runtime never waits for DNS.
+// Each connect performs one lookup; an abandoned thread exits when DNS returns.
 async fn resolve_rendezvous(
     resolve: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
     deadline: Instant,
 ) -> anyhow::Result<Vec<SocketAddr>> {
-    anyhow::ensure!(
-        Instant::now() < deadline,
-        "rendezvous DNS startup deadline elapsed"
-    );
+    if Instant::now() >= deadline {
+        return Err(RendezvousTimeout("rendezvous DNS startup deadline elapsed").into());
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("sglang-rendezvous-dns".into())
@@ -185,7 +198,7 @@ async fn resolve_rendezvous(
         .context("failed to start rendezvous DNS resolver")?;
     timeout_at(deadline, rx)
         .await
-        .context("timed out resolving SGLang rendezvous address")?
+        .map_err(|_| RendezvousTimeout("timed out resolving SGLang rendezvous address"))?
         .context("rendezvous DNS resolver stopped")?
         .context("failed to resolve SGLang rendezvous address")
 }
@@ -235,12 +248,12 @@ fn validate_endpoint(endpoint: &str) -> anyhow::Result<()> {
 const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Connect and discover the engine before the worker registers, which fixes
-/// its role and identity.
+/// its role and identity. Every wait ends at `deadline`.
 pub(crate) async fn bootstrap_discover(
     endpoint: &GrpcEndpoint,
     transport: &GrpcTransportConfig,
+    deadline: Instant,
 ) -> Result<EngineInfo, DynamoError> {
-    let deadline = startup_deadline(transport.startup_deadline)?;
     let client = connect(endpoint, transport, deadline).await?;
     let discovery = retry_unavailable(transport.retry_interval, deadline, || {
         let mut client = client.clone();
@@ -788,6 +801,48 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{error:#}").contains("injected resolver failure"));
+    }
+
+    /// Only the time limit of the lookup is a [`RendezvousTimeout`](super::RendezvousTimeout):
+    /// the caller gives it the class connection timeout, and each other error of the worker
+    /// group the class invalid argument.
+    #[tokio::test]
+    async fn only_the_time_limit_of_the_rendezvous_lookup_is_a_timeout() {
+        let is_timeout = |error: &anyhow::Error| error.is::<super::RendezvousTimeout>();
+
+        // The deadline is in the past: no lookup starts.
+        let error = super::resolve_rendezvous(|| Ok(vec![]), Instant::now())
+            .await
+            .unwrap_err();
+        assert!(is_timeout(&error), "{error:#}");
+        assert_eq!(error.to_string(), "rendezvous DNS startup deadline elapsed");
+
+        // The resolver does not return before the deadline.
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let error = super::resolve_rendezvous(
+            move || {
+                let _ = blocked.recv_timeout(std::time::Duration::from_secs(3));
+                Ok(vec![])
+            },
+            Instant::now() + std::time::Duration::from_millis(25),
+        )
+        .await
+        .unwrap_err();
+        drop(release);
+        assert!(is_timeout(&error), "{error:#}");
+        assert_eq!(
+            error.to_string(),
+            "timed out resolving SGLang rendezvous address"
+        );
+
+        // The resolver fails in time.
+        let error = super::resolve_rendezvous(
+            || Err(std::io::Error::other("injected resolver failure")),
+            Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(!is_timeout(&error), "{error:#}");
     }
 
     #[test]

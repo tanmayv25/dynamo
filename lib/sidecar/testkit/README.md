@@ -41,6 +41,9 @@ Each suite exercises a different request path:
   the SGLang engine from `dynamo-sglang` in-process, with no sidecar child process,
   and sends HTTP requests through the real frontend and router to CPU Mockers
   over native gRPC.
+- `sglang_plugin.rs` calls the SGLang plugin from `dynamo-sglang` as a host does:
+  `connect`, the entries, `close` and the drop of a connection, against the fake
+  SGLang server.
 
 The SGLang fixture is one Rust-server listener. `Fixture::start_node` starts the
 listeners of one node, which share a controller and report one
@@ -75,7 +78,8 @@ clients. That makes peer-loss tests deterministic.
 | --- | --- | --- |
 | `sidecar_mocker_integration.rs` | Shared streaming, errors, cancellation, cleanup, active work release, consumer drop, request/logprob fields and peer teardown for vLLM, SGLang and TensorRT-LLM; native rejection, malformed responses and shutdown during pending SGLang health checks; vLLM engine loss from its health stream; SGLang with one sidecar per node: Abort only on the owning listener, by that dispatch's own rid, for gRPC and native requests, and engine loss naming the lost listener's DP rank | CPU, ordinary pre-merge Cargo tests |
 | `router_sidecar_mocker_integration.rs` | All three backends: registration/error recovery, delayed/interrupted startup, cancellation, SIGTERM, frontend HTTP errors/recovery and real PrefillRouter handoff; all three plus LPX: request migration after engine failure (before or after the first token) and SIGTERM; vLLM/SGLang model alias publication and native-health readiness; SGLang tokenizer/parser discovery and changed-role startup; vLLM withdrawal and process exit on engine loss; SGLang with one sidecar per node: the prefill rank and port through a real PrefillRouter under round-robin over two nodes (with a pinned rank), and withdrawal and process exit when one listener is lost | CPU, ordinary pre-merge Cargo tests |
-| `sglang_sidecar_mocker.rs` | SGLang engine against the SGLang Mocker over gRPC: incremental tokens, logprobs and usage; prefill-to-decode handoff; abort releasing Mocker work; isolated cancellation and shutdown reaching gRPC streams; stored and evicted KV block relay | CPU, ordinary pre-merge Cargo tests |
+| `sglang_sidecar_mocker.rs` | SGLang engine against the SGLang Mocker over gRPC: incremental tokens, logprobs and usage; prefill-to-decode handoff; abort releasing Mocker work; isolated cancellation and shutdown reaching gRPC streams; stored and evicted KV block relay; the conformance suite of a plugin, for the token mode and the encode mode; the abort of one of two calls with one request id | CPU, ordinary pre-merge Cargo tests |
+| `sglang_plugin.rs` | The SGLang plugin against the fake SGLang server: the time budget of `connect` with a native HTTP server that is never ready and with a server that never answers; nothing left running after a `connect` that failed or was dropped; `close` two times and the drop of a connection; the KV event sources with KV routing off, and the capability report row; the abort of a call; the conformance suite of a plugin for the token mode | CPU, ordinary pre-merge Cargo tests |
 
 A generic scenario is reusable code, not evidence that every backend runs it.
 vLLM, SGLang and TensorRT-LLM register the shared wire and process scenarios. TensorRT-LLM uses the existing OpenEngine Mocker through a controlled inference service. Its process tests supply a local model path and verify the context limit returned by OpenEngine.

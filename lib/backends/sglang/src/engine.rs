@@ -1,28 +1,32 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Dynamo backend for SGLang's native `sglang.api.v1` gRPC server and its
-//! native HTTP encoder.
+//! One connection to SGLang's native `sglang.api.v1` gRPC server or to its
+//! native HTTP encoder: what the SGLang plugin returns from `connect`.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use dynamo_backend_common::connection::{
+    CallContext, Description, EngineConnection, Entry, EntryList, EntryServing, ItemStream,
+    KvEventSource, ReleaseRule, ReplyStream, Serving, Shapes, TokenDescription, TokenHead,
+    TokenInput, Tokens,
+};
 use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
-    AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, GenerateContext,
-    KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, ModelInput,
+    DisaggregationMode, DynamoError, LLMEngineOutput, LLMEngineOutputExt, ModelInput,
     PreprocessedRequest, WorkerConfig, usage,
 };
 use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
-use futures::stream::BoxStream;
 use serde_json::Value;
-use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -35,33 +39,66 @@ use crate::node::{self, NodeInfo, NodeTable};
 use crate::proto as pb;
 use crate::protocol::{FrameOutput, ResponseConverter, Target, build_generate_request};
 
-pub struct SglangEngine {
+/// One connection to SGLang, with one tokens entry.
+///
+/// The serving object of the entry holds the gRPC channels and the native HTTP
+/// clients of the node's listeners, or the encoder's HTTP client. The host
+/// keeps that object for as long as it has the entry, so the connection
+/// releases through `stop`: `close` and `Drop` cancel it, which ends the watch
+/// task and each open call.
+pub(crate) struct SglangConnection {
+    entries: EntryList,
+    stop: CancellationToken,
+    /// Cancelled once SGLang is lost, with the reason set first.
+    lost: CancellationToken,
+    lost_reason: Arc<std::sync::OnceLock<String>>,
+    is_closed: AtomicBool,
+}
+
+/// What a call reaches behind the entry.
+enum Service {
+    Language(Arc<Language>),
+    Encoder(Arc<Encoder>),
+}
+
+/// The listeners of a language node and what each call needs of the node.
+struct Language {
+    mode: DisaggregationMode,
+    bootstrap_host: Option<String>,
+    /// Media requests must carry an encoder result, which SGLang then consumes.
+    route_to_encoder: bool,
+    listeners: NodeListeners,
+    combined_token_limit: Option<u32>,
+    /// The time limit of one Abort RPC.
+    abort_timeout: Duration,
+}
+
+/// The serving object of the entry.
+struct SglangServing {
+    service: Service,
+    /// The stop token of the connection.
+    stop: CancellationToken,
+}
+
+/// What SGLang reports at the endpoint a `connect` dials.
+enum NativeService {
+    /// The node's listeners, as the endpoint's listener reported them.
+    Language(NodeTable),
+    Encoder(Arc<Encoder>),
+}
+
+/// The role and the identity that a `connect` found before it reaches the
+/// node's other listeners, and the worker settings of its entry.
+struct Bootstrap {
     endpoint: GrpcEndpoint,
     transport: GrpcTransportConfig,
     disaggregation_mode: DisaggregationMode,
     bootstrap_host: Option<String>,
     service: NativeService,
-    /// Media requests must carry an encoder result, which SGLang then consumes.
     route_to_encoder: bool,
     native_http_max_event_bytes: usize,
-    state: OnceCell<StartedState>,
-    cancel: CancellationToken,
-    /// Cancelled once SGLang is lost after `start`, with the reason set first.
-    lost: CancellationToken,
-    lost_reason: Arc<std::sync::OnceLock<String>>,
-}
-
-enum NativeService {
-    /// The node's listeners, as the endpoint's listener reported them at
-    /// bootstrap.
-    Language(NodeTable),
-    Encoder(Box<Encoder>),
-}
-
-struct StartedState {
-    listeners: NodeListeners,
-    kv_event_sources: Vec<DiscoveredKvEventSource>,
-    combined_token_limit: Option<u32>,
+    /// The caller's worker settings, with what SGLang reports filled in.
+    worker: WorkerConfig,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -117,7 +154,8 @@ impl SglangEncoderOptions {
     }
 }
 
-/// What [`SglangEngine::connect`] needs beyond what SGLang reports about itself.
+/// What a `connect` of the SGLang plugin needs beyond what SGLang reports
+/// about itself.
 #[derive(Clone, Debug)]
 pub struct SglangEngineOptions {
     /// A listener of the SGLang node this engine serves. For an encode
@@ -128,6 +166,9 @@ pub struct SglangEngineOptions {
     /// disaggregation bootstrap port. By default it is derived from SGLang's
     /// concrete `host`, then `dist_init_addr`, then `bootstrap_host_fallback`.
     pub bootstrap_host: Option<String>,
+    /// The last fallback of `bootstrap_host`. [`SglangPlugin`](crate::SglangPlugin) sets it
+    /// from the host of the target in each `connect`: a value that a caller sets here is not
+    /// read.
     pub bootstrap_host_fallback: BootstrapHostFallback,
     /// Maximum size, in bytes, of one event line in SGLang's native
     /// `/generate` stream. Each in-flight request may buffer up to this much.
@@ -137,12 +178,12 @@ pub struct SglangEngineOptions {
     /// The model of an encode worker. Left at its default for a language
     /// worker.
     pub encoder: SglangEncoderOptions,
-    /// The caller's worker settings. [`SglangEngine::connect`] replaces
-    /// `disaggregation_mode`, `model_name` and `served_model_name` with what
-    /// SGLang reports, sets `model_input` to `Tokens`, and replaces a
-    /// disaggregated role's `component` with that role's. A parser the caller
-    /// set is kept; one left unset is SGLang's. `structural_tag` comes from
-    /// the option above, not from this field.
+    /// The caller's worker settings. The entry's description has them with
+    /// `disaggregation_mode`, `model_name` and `served_model_name` replaced by
+    /// what SGLang reports, `model_input` set to `Tokens`, and a
+    /// disaggregated role's `component` replaced by that role's. A parser the
+    /// caller set is kept; one left unset is SGLang's. `structural_tag` comes
+    /// from the option above, not from this field.
     ///
     /// The encode role is the caller's to set, since the native encoder
     /// reports none: `disaggregation_mode` then stays `Encode`, and the model
@@ -201,27 +242,66 @@ impl SglangEngineOptions {
     }
 }
 
-impl SglangEngine {
-    /// Ask SGLang what it serves, then build the engine and the worker
-    /// configuration that serves it. Waits for SGLang to answer, up to
-    /// `transport.startup_deadline`.
-    pub async fn connect(
-        options: SglangEngineOptions,
-    ) -> Result<(Self, WorkerConfig), DynamoError> {
-        options.validate()?;
-        // The native encoder serves HTTP only, so it has no discovery RPCs.
-        if options.worker.disaggregation_mode.is_encode() {
-            return Self::from_encoder_options(options);
-        }
-        let discovery = client::bootstrap_discover(&options.endpoint, &options.transport).await?;
-        Self::from_discovered(options, discovery)
-    }
+/// Ask SGLang what it serves, wait until every listener of its node is
+/// healthy, and give the connection that serves it.
+///
+/// The whole call has one time budget: `transport.startup_deadline`, or
+/// `connect_timeout` when that is shorter. Each wait uses what is left of it.
+/// Nothing that the call starts outlives its future: the watch task starts
+/// after the last wait.
+pub(crate) async fn connect(
+    options: SglangEngineOptions,
+    connect_timeout: Duration,
+) -> Result<SglangConnection, DynamoError> {
+    options.validate()?;
+    let budget = options.transport.startup_deadline.min(connect_timeout);
+    let deadline = client::startup_deadline(budget)?;
+    // The channel pool and the error texts read the deadline of the transport.
+    let options = SglangEngineOptions {
+        transport: GrpcTransportConfig {
+            startup_deadline: budget,
+            ..options.transport
+        },
+        ..options
+    };
+    end_at(deadline, budget, connect_by(options, deadline)).await
+}
 
+/// Give what `connecting` gives, or a connection-timeout error at `deadline`.
+/// Each wait of a `connect` ends at `deadline` with an error of its own. This
+/// limit is for a wait that does not.
+async fn end_at<T>(
+    deadline: Instant,
+    budget: Duration,
+    connecting: impl Future<Output = Result<T, DynamoError>>,
+) -> Result<T, DynamoError> {
+    match tokio::time::timeout_at(deadline, connecting).await {
+        Ok(connected) => connected,
+        Err(_) => Err(client::connection_timeout(format!(
+            "SGLang connect did not end within {budget:?}"
+        ))),
+    }
+}
+
+async fn connect_by(
+    options: SglangEngineOptions,
+    deadline: Instant,
+) -> Result<SglangConnection, DynamoError> {
+    // The native encoder serves HTTP only, so it has no discovery RPCs.
+    let bootstrap = if options.worker.disaggregation_mode.is_encode() {
+        Bootstrap::from_encoder_options(options)?
+    } else {
+        let discovery =
+            client::bootstrap_discover(&options.endpoint, &options.transport, deadline).await?;
+        Bootstrap::from_discovered(options, discovery)?
+    };
+    bootstrap.connect(deadline).await
+}
+
+impl Bootstrap {
     /// An encode worker for SGLang's native HTTP encoder at `endpoint`. The
     /// encoder reports no metadata, so the model comes from the options.
-    fn from_encoder_options(
-        options: SglangEngineOptions,
-    ) -> Result<(Self, WorkerConfig), DynamoError> {
+    fn from_encoder_options(options: SglangEngineOptions) -> Result<Self, DynamoError> {
         let model_path = options.encoder_model_path()?.to_string();
         let SglangEngineOptions {
             endpoint,
@@ -251,7 +331,7 @@ impl SglangEngine {
         );
 
         let disaggregation_mode = DisaggregationMode::Encode;
-        let config = WorkerConfig {
+        let worker = WorkerConfig {
             component: disaggregation_mode
                 .registration_component(&worker.component)
                 .to_string(),
@@ -264,29 +344,23 @@ impl SglangEngine {
             ..worker
         };
 
-        Ok((
-            Self {
-                endpoint,
-                transport,
-                disaggregation_mode,
-                bootstrap_host: None,
-                service: NativeService::Encoder(Box::new(service)),
-                route_to_encoder: false,
-                native_http_max_event_bytes: native_http_max_event_bytes.get(),
-                state: OnceCell::new(),
-                cancel: CancellationToken::new(),
-                lost: CancellationToken::new(),
-                lost_reason: Arc::default(),
-            },
-            config,
-        ))
+        Ok(Self {
+            endpoint,
+            transport,
+            disaggregation_mode,
+            bootstrap_host: None,
+            service: NativeService::Encoder(Arc::new(service)),
+            route_to_encoder: false,
+            native_http_max_event_bytes: native_http_max_event_bytes.get(),
+            worker,
+        })
     }
 
     /// A language worker, whose role and identity SGLang reports.
     fn from_discovered(
         options: SglangEngineOptions,
         discovery: EngineInfo,
-    ) -> Result<(Self, WorkerConfig), DynamoError> {
+    ) -> Result<Self, DynamoError> {
         let SglangEngineOptions {
             endpoint,
             transport,
@@ -326,11 +400,14 @@ impl SglangEngine {
             "sglang sidecar bootstrapped native gRPC discovery"
         );
 
-        let config = WorkerConfig {
+        let worker = WorkerConfig {
             component: disaggregation_mode
                 .registration_component(&worker.component)
                 .to_string(),
             disaggregation_mode,
+            // The identity of the engine is what SGLang reports, also when the
+            // caller set a name: the entry registers the model that the engine
+            // serves, under the name that the engine serves it by.
             model_name: discovery.tokenizer_path.clone(),
             served_model_name: discovery.served_model_name.clone(),
             model_input: ModelInput::Tokens,
@@ -345,37 +422,153 @@ impl SglangEngine {
             ..worker
         };
 
-        Ok((
-            Self {
-                endpoint,
-                transport,
-                disaggregation_mode,
-                bootstrap_host,
-                service: NativeService::Language(discovery.table),
-                route_to_encoder,
-                native_http_max_event_bytes: native_http_max_event_bytes.get(),
-                state: OnceCell::new(),
-                cancel: CancellationToken::new(),
-                lost: CancellationToken::new(),
-                lost_reason: Arc::default(),
-            },
-            config,
-        ))
+        Ok(Self {
+            endpoint,
+            transport,
+            disaggregation_mode,
+            bootstrap_host,
+            service: NativeService::Language(discovery.table),
+            route_to_encoder,
+            native_http_max_event_bytes: native_http_max_event_bytes.get(),
+            worker,
+        })
     }
 
-    /// Report the engine lost once `serving` resolves with the reason.
-    fn monitor(&self, serving: impl Future<Output = String> + Send + 'static) {
-        let (stop, lost) = (self.cancel.child_token(), self.lost.clone());
-        let reason = Arc::clone(&self.lost_reason);
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = stop.cancelled() => {}
-                why = serving => {
-                    let _ = reason.set(why);
-                    lost.cancel();
-                }
+    /// Reach what the bootstrap found and build the connection that serves
+    /// it. Every wait ends at `deadline`.
+    async fn connect(&self, deadline: Instant) -> Result<SglangConnection, DynamoError> {
+        match &self.service {
+            NativeService::Encoder(encoder) => {
+                encoder
+                    .await_health(deadline, self.transport.retry_interval)
+                    .await?;
+                let mut description = encoder.description(self.worker.clone());
+                description.shapes = Shapes::ONE_IN_MANY_OUT;
+                description.release = ReleaseRule::EncoderResult;
+                Ok(SglangConnection::serve(
+                    description,
+                    Vec::new(),
+                    Service::Encoder(Arc::clone(encoder)),
+                    encoder.watch_serving(),
+                ))
             }
-        });
+            NativeService::Language(table) => self.connect_language(table, deadline).await,
+        }
+    }
+
+    /// Connect to every listener of the node, wait until each is healthy, and
+    /// describe the node as one entry.
+    async fn connect_language(
+        &self,
+        table: &NodeTable,
+        deadline: Instant,
+    ) -> Result<SglangConnection, DynamoError> {
+        let mode = self.disaggregation_mode;
+        // Every listener, concurrently, under the one deadline: a node
+        // registers only when all of its ranks can serve.
+        let endpoints = (0..table.len())
+            .map(|index| node::listener_endpoint(&self.endpoint, table, index))
+            .collect::<Result<Vec<_>, _>>()?;
+        let started = futures::future::try_join_all(table.listeners.iter().zip(&endpoints).map(
+            |(entry, endpoint)| self.start_listener(endpoint, entry.dp_rank, table, deadline),
+        ))
+        .await?;
+        let infos: Vec<_> = started.iter().map(|(_, info)| info).collect();
+        let node = NodeInfo::from_listeners(table, &infos, mode)?;
+
+        let mut description = build_description(
+            &node,
+            mode,
+            self.bootstrap_host.clone(),
+            node.bootstrap_ports[0],
+            self.worker.clone(),
+        )?;
+        // Before native HTTP readiness, which may spend the rest of the
+        // deadline: the worker group's DNS lookup needs some of it.
+        let kv_event_sources = discover_kv_event_sources(&node, &mut description, deadline).await?;
+        let native_http = self.native_http(&started, &endpoints, deadline).await?;
+        if self.route_to_encoder {
+            encoder::require_encoder_result(&mut description);
+        }
+        if native_http.is_some() {
+            description
+                .runtime_data
+                .insert("sglang_generate".into(), true.into());
+            description.runtime_data.insert(
+                dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY
+                    .into(),
+                generate_engine_info(&node.engine),
+            );
+        }
+        let mut native_http = native_http.map(Vec::into_iter);
+        let listeners = started
+            .into_iter()
+            .zip(endpoints)
+            .zip(&node.bootstrap_ports)
+            .map(|(((pool, info), endpoint), bootstrap_port)| {
+                let native_http = native_http.as_mut().and_then(Iterator::next);
+                Listener {
+                    dp_rank: info.dp_rank,
+                    endpoint,
+                    pool,
+                    native_http,
+                    bootstrap_port: *bootstrap_port,
+                }
+            })
+            .collect::<Vec<_>>();
+        let connection_count: usize = listeners.iter().map(|listener| listener.pool.len()).sum();
+        let listeners = NodeListeners::new(node.start_rank, node.global_dp_size, listeners)?;
+        let serving = listeners.watch_serving(self.transport.connect_attempt_timeout);
+
+        let kv_event_source_count = kv_event_sources.len();
+        let combined_token_limit = combined_token_limit(&node.engine);
+        if lacks_draft_reserve(&node.engine) {
+            tracing::warn!(
+                "SGLang runs EAGLE speculative decoding but reports no draft-token reserve \
+                 (GetServerInfo.num_reserved_tokens); it predates the api.v1 discovery fields \
+                 listed in lib/sidecar/sglang/README.md, so no token budget is published"
+            );
+        }
+        if combined_token_limit.is_none() {
+            tracing::warn!("requests without max_tokens keep SGLang's 128-token default");
+        }
+        tracing::info!(
+            model = %description.model,
+            mode = ?mode,
+            dp_ranks = ?(node.start_rank..node.start_rank + node.size),
+            dp_size = node.global_dp_size,
+            listeners = ?table.listeners,
+            bootstrap_ports = ?node.bootstrap_ports,
+            connections = connection_count,
+            kv_event_sources = kv_event_source_count,
+            "sglang sidecar started"
+        );
+        // The host subscribes to these only when KV routing is on.
+        let kv_events = kv_event_sources
+            .into_iter()
+            .map(|source| KvEventSource::Zmq {
+                heartbeat_timeout: None,
+                endpoint: source.endpoint,
+                topic: source.topic,
+                dp_rank: source.dp_rank,
+                image_token_id: None,
+                idempotent_stores: true,
+            })
+            .collect();
+        let language = Language {
+            mode,
+            bootstrap_host: self.bootstrap_host.clone(),
+            route_to_encoder: self.route_to_encoder,
+            listeners,
+            combined_token_limit,
+            abort_timeout: self.transport.connect_attempt_timeout,
+        };
+        Ok(SglangConnection::serve(
+            description,
+            kv_events,
+            Service::Language(Arc::new(language)),
+            serving,
+        ))
     }
 
     /// Connect to the listener for `dp_rank` and wait until it is healthy,
@@ -490,127 +683,121 @@ impl SglangEngine {
     }
 }
 
-#[async_trait]
-impl LLMEngine for SglangEngine {
-    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-        if self.state.initialized() {
-            return Err(client::engine_shutdown("sglang sidecar already started"));
-        }
-        let mode = self.disaggregation_mode;
-        let table = match &self.service {
-            NativeService::Language(table) => table,
-            NativeService::Encoder(encoder) => {
-                let config = encoder.start(&self.transport).await?;
-                self.monitor(encoder.watch_serving());
-                return Ok(config);
-            }
+impl SglangConnection {
+    /// The connection whose one entry is `description` over `service`, with a
+    /// task that reports SGLang lost once `serving` resolves with the reason.
+    /// The task is the only thing a `connect` leaves running, so this is its
+    /// last step, after its last wait.
+    fn serve(
+        description: Description,
+        kv_events: Vec<KvEventSource>,
+        service: Service,
+        serving: impl Future<Output = String> + Send + 'static,
+    ) -> Self {
+        let stop = CancellationToken::new();
+        let entry = Entry::new(
+            description,
+            EntryServing::Tokens(Arc::new(SglangServing {
+                service,
+                stop: stop.clone(),
+            })),
+        )
+        .with_kv_events(kv_events);
+        let connection = Self {
+            entries: EntryList::new(vec![entry]),
+            stop,
+            lost: CancellationToken::new(),
+            lost_reason: Arc::default(),
+            is_closed: AtomicBool::new(false),
         };
-
-        // Every listener, concurrently, under one startup deadline: a node
-        // registers only when all of its ranks can serve.
-        let deadline = client::startup_deadline(self.transport.startup_deadline)?;
-        let endpoints = (0..table.len())
-            .map(|index| node::listener_endpoint(&self.endpoint, table, index))
-            .collect::<Result<Vec<_>, _>>()?;
-        let started = futures::future::try_join_all(table.listeners.iter().zip(&endpoints).map(
-            |(entry, endpoint)| self.start_listener(endpoint, entry.dp_rank, table, deadline),
-        ))
-        .await?;
-        let infos: Vec<_> = started.iter().map(|(_, info)| info).collect();
-        let node = NodeInfo::from_listeners(table, &infos, mode)?;
-
-        let mut config = build_engine_config(
-            &node,
-            mode,
-            self.bootstrap_host.clone(),
-            node.bootstrap_ports[0],
-        )?;
-        // Before native HTTP readiness, which may spend the rest of the
-        // startup deadline: the worker group's DNS lookup needs some of it.
-        let kv_event_sources = discover_kv_event_sources(&node, &mut config, deadline).await?;
-        let native_http = self.native_http(&started, &endpoints, deadline).await?;
-        if self.route_to_encoder {
-            encoder::require_encoder_result(&mut config);
-        }
-        if native_http.is_some() {
-            config
-                .runtime_data
-                .insert("sglang_generate".into(), true.into());
-            config.runtime_data.insert(
-                dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY
-                    .into(),
-                generate_engine_info(&node.engine),
-            );
-        }
-        let mut native_http = native_http.map(Vec::into_iter);
-        let listeners = started
-            .into_iter()
-            .zip(endpoints)
-            .zip(&node.bootstrap_ports)
-            .map(|(((pool, info), endpoint), bootstrap_port)| {
-                let native_http = native_http.as_mut().and_then(Iterator::next);
-                Listener {
-                    dp_rank: info.dp_rank,
-                    endpoint,
-                    pool,
-                    native_http,
-                    bootstrap_port: *bootstrap_port,
+        let (stopped, lost) = (connection.stop.clone(), connection.lost.clone());
+        let reason = Arc::clone(&connection.lost_reason);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stopped.cancelled() => {}
+                why = serving => {
+                    let _ = reason.set(why);
+                    lost.cancel();
                 }
-            })
-            .collect::<Vec<_>>();
-        let connection_count: usize = listeners.iter().map(|listener| listener.pool.len()).sum();
-        let listeners = NodeListeners::new(node.start_rank, node.global_dp_size, listeners)?;
-        let serving = listeners.watch_serving(self.transport.connect_attempt_timeout);
+            }
+        });
+        connection
+    }
+}
 
-        let kv_event_source_count = kv_event_sources.len();
-        let combined_token_limit = combined_token_limit(&node.engine);
-        if lacks_draft_reserve(&node.engine) {
-            tracing::warn!(
-                "SGLang runs EAGLE speculative decoding but reports no draft-token reserve \
-                 (GetServerInfo.num_reserved_tokens); it predates the api.v1 discovery fields \
-                 listed in lib/sidecar/sglang/README.md, so no token budget is published"
-            );
-        }
-        if combined_token_limit.is_none() {
-            tracing::warn!("requests without max_tokens keep SGLang's 128-token default");
-        }
-        self.state
-            .set(StartedState {
-                listeners,
-                kv_event_sources,
-                combined_token_limit,
-            })
-            .map_err(|_| client::engine_shutdown("sglang sidecar already started"))?;
-        tracing::info!(
-            model = %config.model,
-            mode = ?mode,
-            dp_ranks = ?(node.start_rank..node.start_rank + node.size),
-            dp_size = node.global_dp_size,
-            listeners = ?table.listeners,
-            bootstrap_ports = ?node.bootstrap_ports,
-            connections = connection_count,
-            kv_event_sources = kv_event_source_count,
-            "sglang sidecar started"
-        );
-        self.monitor(serving);
-        Ok(config)
+#[async_trait]
+impl EngineConnection for SglangConnection {
+    fn entries(&self) -> Vec<Entry> {
+        self.entries.take()
     }
 
-    async fn generate(
-        &self,
-        mut request: PreprocessedRequest,
-        ctx: GenerateContext,
-    ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
-        if let NativeService::Encoder(encoder) = &self.service {
-            return encoder.encode(request, ctx, self.cancel.child_token());
+    async fn lost(&self) -> DynamoError {
+        self.lost.cancelled().await;
+        let reason = self.lost_reason.get().map_or("unknown", String::as_str);
+        client::engine_shutdown(format!("SGLang engine lost: {reason}"))
+    }
+
+    async fn close(&self) {
+        if self.is_closed.swap(true, Ordering::SeqCst) {
+            return;
         }
-        let state = self
-            .state
-            .get()
-            .ok_or_else(|| client::engine_shutdown("generate called before start"))?;
+        self.stop.cancel();
+        tracing::info!("sglang sidecar shutdown complete");
+    }
+}
+
+impl Drop for SglangConnection {
+    /// A host can drop a connection with no `close`.
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+#[async_trait]
+impl Serving<Tokens> for SglangServing {
+    async fn call(
+        &self,
+        head: TokenHead,
+        mut input: ItemStream<TokenInput>,
+        ctx: CallContext,
+    ) -> Result<((), ReplyStream<LLMEngineOutput>), DynamoError> {
+        let request = head.join_first(&mut input).await?;
+        let stop = self.stop.child_token();
+        let stream = match &self.service {
+            Service::Encoder(encoder) => encoder.encode(request, ctx, stop)?,
+            Service::Language(language) => language.generate(request, ctx, stop)?,
+        };
+        Ok(((), stream))
+    }
+}
+
+impl Language {
+    /// Send the request to the listener of its DP rank, over native HTTP
+    /// `/generate` when the request carries that payload and over gRPC
+    /// otherwise.
+    fn generate(
+        self: &Arc<Self>,
+        mut request: PreprocessedRequest,
+        ctx: CallContext,
+        cancel: CancellationToken,
+    ) -> Result<ReplyStream<LLMEngineOutput>, DynamoError> {
+        // The abort goes by the rid of this call's dispatch, on the listener
+        // that runs it, whether the call opens through gRPC or native HTTP.
+        // The dispatch is recorded under the address of this context.
+        let (language, context) = (Arc::clone(self), ctx.inner_arc());
+        ctx.on_abort(move || {
+            let (language, context) = (Arc::clone(&language), Arc::clone(&context));
+            async move {
+                language
+                    .listeners
+                    .abort(&context, language.abort_timeout)
+                    .await;
+            }
+        });
+
         let encode = encoder::validate_consumer(&request, ctx.id(), self.route_to_encoder)?;
-        let mode = self.disaggregation_mode;
-        let listeners = &state.listeners;
+        let mode = self.mode;
+        let listeners = &self.listeners;
         let dispatch = listeners.select(&request, mode)?;
         let listener = &listeners.listeners[dispatch.index];
         let dispatched = match encode {
@@ -640,12 +827,12 @@ impl LLMEngine for SglangEngine {
                     "native SGLang Generate is unavailable because no ready incremental HTTP endpoint was discovered",
                 )
             })?;
-            let stream = native_http.generate(native_request, ctx, self.cancel.child_token());
+            let stream = native_http.generate(native_request, ctx, cancel);
             return Ok(dispatched.attach(stream));
         }
         if request.stop_conditions.max_tokens.is_none() {
             request.stop_conditions.max_tokens = omitted_max_tokens_default(
-                state.combined_token_limit,
+                self.combined_token_limit,
                 request.token_ids.len(),
                 request.stop_conditions.min_tokens,
             );
@@ -661,7 +848,6 @@ impl LLMEngine for SglangEngine {
             build_generate_request(&request, dispatched.rid(), mode, target)?;
         let is_prefill = mode.is_prefill();
         let mut prefill_handoff = if is_prefill { rendezvous } else { None };
-        let cancel = self.cancel.child_token();
         let mut converter = ResponseConverter::new(
             is_prefill,
             return_tokens_as_ids,
@@ -768,57 +954,6 @@ impl LLMEngine for SglangEngine {
                 }
             }
         })))
-    }
-
-    /// An encode worker's release of an earlier encode runs no inference.
-    fn is_cleanup_request(&self, request: &PreprocessedRequest) -> bool {
-        self.disaggregation_mode.is_encode() && request.is_encoder_result_release()
-    }
-
-    /// Aborts the request by its dispatch's rid, on the listener that runs
-    /// it, whether it was opened through gRPC or native HTTP.
-    async fn abort(&self, ctx: Arc<dyn AsyncEngineContext>) {
-        let Some(state) = self.state.get() else {
-            return;
-        };
-        state
-            .listeners
-            .abort(&ctx, self.transport.connect_attempt_timeout)
-            .await;
-    }
-
-    async fn cleanup(&self) -> Result<(), DynamoError> {
-        self.cancel.cancel();
-        tracing::info!("sglang sidecar shutdown complete");
-        Ok(())
-    }
-
-    async fn engine_lost(&self) -> DynamoError {
-        self.lost.cancelled().await;
-        let reason = self.lost_reason.get().map_or("unknown", String::as_str);
-        client::engine_shutdown(format!("SGLang engine lost: {reason}"))
-    }
-
-    async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
-        if self.disaggregation_mode.is_encode() {
-            return Ok(Vec::new());
-        }
-        let state = self
-            .state
-            .get()
-            .ok_or_else(|| client::engine_shutdown("sglang sidecar is not started"))?;
-        Ok(state
-            .kv_event_sources
-            .iter()
-            .map(|source| KvEventSource::Zmq {
-                heartbeat_timeout: None,
-                endpoint: source.endpoint.clone(),
-                topic: source.topic.clone(),
-                dp_rank: source.dp_rank,
-                image_token_id: None,
-                idempotent_stores: true,
-            })
-            .collect())
     }
 }
 
@@ -933,28 +1068,38 @@ fn is_routable_host(host: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// The class of an error of the worker group. The time limit of the lookup
+/// can pass at a later `connect`, so a host must not read it as a wrong
+/// setting. Each other error is a wrong setting.
+fn worker_group_error(error: anyhow::Error) -> DynamoError {
+    match error.downcast_ref::<client::RendezvousTimeout>() {
+        Some(timeout) => client::connection_timeout(timeout.to_string()),
+        None => client::invalid_argument(error.to_string()),
+    }
+}
+
 /// The KV-event publishers of every listener of the node. Each must publish
 /// at the registered block size; the worker group is published for
 /// multi-node deployments.
 async fn discover_kv_event_sources(
     node: &NodeInfo,
-    config: &mut EngineConfig,
+    description: &mut Description,
     deadline: Instant,
 ) -> Result<Vec<DiscoveredKvEventSource>, DynamoError> {
     let metadata = &node.kv_events;
-    let llm = config
-        .llm
+    let tokens = description
+        .tokens
         .as_ref()
         .ok_or_else(|| client::invalid_argument("KV sources require LLM registration"))?;
     metadata
-        .validate_registration(llm.kv_cache_block_size)
+        .validate_registration(tokens.kv_cache_block_size)
         .map_err(|error| client::invalid_argument(error.to_string()))?;
     if let Some(group_id) = metadata
         .worker_group_id(deadline)
         .await
-        .map_err(|error| client::invalid_argument(error.to_string()))?
+        .map_err(worker_group_error)?
     {
-        config
+        description
             .runtime_data
             .insert(WORKER_GROUP_KEY.into(), group_id.into());
     }
@@ -1039,15 +1184,16 @@ fn generate_engine_info(engine: &EngineInfo) -> serde_json::Value {
     })
 }
 
-/// The node's one worker registration: the start listener's identity and
+/// What the node's one entry serves: the start listener's identity and
 /// limits, the least KV capacity of any listener, and DP ranks
-/// `[start_rank, start_rank + size)`.
-fn build_engine_config(
+/// `[start_rank, start_rank + size)`, with the worker settings `worker`.
+fn build_description(
     node: &NodeInfo,
     mode: DisaggregationMode,
     bootstrap_host: Option<String>,
     bootstrap_port: Option<u16>,
-) -> Result<EngineConfig, DynamoError> {
+    worker: WorkerConfig,
+) -> Result<Description, DynamoError> {
     let discovery = &node.engine;
     let page_size = discovery.page_size;
     let kv_cache_block_size = page_size.map(|size| size.saturating_mul(discovery.dcp_size));
@@ -1093,29 +1239,28 @@ fn build_engine_config(
         );
     }
 
-    Ok(EngineConfig {
-        model: discovery.model_path.clone(),
-        served_model_name: discovery.served_model_name.clone(),
-        model_aliases: Vec::new(),
-        runtime_data,
-        llm: Some(LlmRegistration {
-            context_length: discovery.context_length,
-            kv_cache_block_size,
-            total_kv_blocks,
-            max_num_seqs,
-            max_num_batched_tokens,
-            max_gpu_lora_count: None,
-            data_parallel_size: Some(node.size),
-            data_parallel_start_rank: Some(node.start_rank),
-            enable_eagle,
-            bootstrap_host: mode.is_prefill().then_some(bootstrap_host).flatten(),
-            // With several DP ranks, register no port: the frontend then takes
-            // the bootstrap address from the prefill's first response.
-            bootstrap_port: (mode.is_prefill() && node.global_dp_size <= 1)
-                .then_some(bootstrap_port)
-                .flatten(),
-        }),
-    })
+    let mut description = Description::new(discovery.model_path.clone(), worker);
+    description.served_model_name = discovery.served_model_name.clone();
+    description.runtime_data = runtime_data;
+    description.shapes = Shapes::ONE_IN_MANY_OUT;
+    description.tokens = Some(TokenDescription {
+        context_length: discovery.context_length,
+        kv_cache_block_size,
+        total_kv_blocks,
+        max_num_seqs,
+        max_num_batched_tokens,
+        max_gpu_lora_count: None,
+        data_parallel_size: Some(node.size),
+        data_parallel_start_rank: Some(node.start_rank),
+        enable_eagle,
+        bootstrap_host: mode.is_prefill().then_some(bootstrap_host).flatten(),
+        // With several DP ranks, register no port: the frontend then takes
+        // the bootstrap address from the prefill's first response.
+        bootstrap_port: (mode.is_prefill() && node.global_dp_size <= 1)
+            .then_some(bootstrap_port)
+            .flatten(),
+    });
+    Ok(description)
 }
 
 #[cfg(test)]
@@ -1132,39 +1277,41 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        BootstrapHostFallback, DisaggregationMode, DiscoveredKvEventSource, EngineConfig,
-        EngineInfo, SglangEncoderOptions, SglangEngine, SglangEngineOptions, WORKER_GROUP_KEY,
-        combined_token_limit, discovery_bootstrap_port, lacks_draft_reserve,
+        Bootstrap, BootstrapHostFallback, Description, DisaggregationMode, DiscoveredKvEventSource,
+        EngineInfo, SglangEncoderOptions, SglangEngineOptions, WORKER_GROUP_KEY,
+        combined_token_limit, discovery_bootstrap_port, end_at, lacks_draft_reserve,
         omitted_max_tokens_default, resolve_bootstrap_host, resolve_bootstrap_host_with_local,
         sglang_eagle_enabled,
     };
+    use crate::client;
     use crate::discovery;
     use crate::node::node_of;
     use crate::proto as pb;
 
-    /// The registration of one listener's node.
-    fn build_engine_config(
+    /// The description of one listener's node.
+    fn build_description(
         info: &EngineInfo,
         mode: DisaggregationMode,
         bootstrap_host: Option<String>,
         bootstrap_port: Option<u16>,
-    ) -> Result<EngineConfig, DynamoError> {
-        super::build_engine_config(
+    ) -> Result<Description, DynamoError> {
+        super::build_description(
             &node_of(std::slice::from_ref(info), DisaggregationMode::Aggregated)?,
             mode,
             bootstrap_host,
             bootstrap_port,
+            WorkerConfig::default(),
         )
     }
 
     async fn discover_kv_event_sources(
         info: &EngineInfo,
-        config: &mut EngineConfig,
+        description: &mut Description,
         deadline: Instant,
     ) -> Result<Vec<DiscoveredKvEventSource>, DynamoError> {
         super::discover_kv_event_sources(
             &node_of(std::slice::from_ref(info), DisaggregationMode::Aggregated)?,
-            config,
+            description,
             deadline,
         )
         .await
@@ -1270,7 +1417,8 @@ mod tests {
                 reported.server.disaggregation_mode = mode.into();
             });
             discovery.served_model_name = Some("public-model".into());
-            let (engine, config) = SglangEngine::from_discovered(options, discovery).unwrap();
+            let bootstrap = Bootstrap::from_discovered(options, discovery).unwrap();
+            let config = &bootstrap.worker;
 
             assert_eq!(config.namespace, "test-namespace");
             assert_eq!(config.component, component);
@@ -1294,17 +1442,16 @@ mod tests {
                     "decode"
                 }
             );
-            assert_eq!(engine.disaggregation_mode, config.disaggregation_mode);
-            assert_eq!(engine.endpoint.as_str(), "http://worker.example:30001");
-            assert_eq!(engine.transport.connections.get(), 3);
-            assert_eq!(engine.transport.connect_attempt_timeout.as_secs(), 7);
-            assert_eq!(engine.transport.retry_interval.as_secs(), 2);
-            assert_eq!(engine.transport.startup_deadline.as_secs(), 11);
-            assert!(engine.bootstrap_host.is_none());
+            assert_eq!(bootstrap.disaggregation_mode, config.disaggregation_mode);
+            assert_eq!(bootstrap.endpoint.as_str(), "http://worker.example:30001");
+            assert_eq!(bootstrap.transport.connections.get(), 3);
+            assert_eq!(bootstrap.transport.connect_attempt_timeout.as_secs(), 7);
+            assert_eq!(bootstrap.transport.retry_interval.as_secs(), 2);
+            assert_eq!(bootstrap.transport.startup_deadline.as_secs(), 11);
+            assert!(bootstrap.bootstrap_host.is_none());
             assert!(
-                matches!(&engine.service, super::NativeService::Language(table) if table.len() == 1)
+                matches!(&bootstrap.service, super::NativeService::Language(table) if table.len() == 1)
             );
-            assert!(!engine.state.initialized());
         }
     }
 
@@ -1323,26 +1470,28 @@ mod tests {
             let mut options = options();
             options.worker.reasoning_parser = cli_reasoning.map(str::to_string);
             options.worker.tool_call_parser = cli_tools.map(str::to_string);
-            let (_, config) = SglangEngine::from_discovered(
+            let config = Bootstrap::from_discovered(
                 options,
                 discovery(|reported| {
                     reported.model.reasoning_parser = Some("native-reasoning".into());
                     reported.model.tool_call_parser = Some("native-tools".into());
                 }),
             )
-            .unwrap();
+            .unwrap()
+            .worker;
             assert_eq!(config.reasoning_parser.as_deref(), Some(expected_reasoning));
             assert_eq!(config.tool_call_parser.as_deref(), Some(expected_tools));
         }
         for native in [Some(String::new()), None] {
-            let (_, config) = SglangEngine::from_discovered(
+            let config = Bootstrap::from_discovered(
                 options(),
                 discovery(|reported| {
                     reported.model.reasoning_parser = native.clone();
                     reported.model.tool_call_parser = native;
                 }),
             )
-            .unwrap();
+            .unwrap()
+            .worker;
             assert!(config.reasoning_parser.is_none());
             assert!(config.tool_call_parser.is_none());
         }
@@ -1353,8 +1502,8 @@ mod tests {
         let resolved = |flag: Option<StructuralTagFlag>| {
             let mut options = options();
             options.structural_tag = flag;
-            let (_, config) = SglangEngine::from_discovered(options, discovery(|_| {})).unwrap();
-            config.structural_tag
+            let bootstrap = Bootstrap::from_discovered(options, discovery(|_| {})).unwrap();
+            bootstrap.worker.structural_tag
         };
         // No setting: on, as the sidecar is without `--dyn-structural-tag`.
         assert_eq!(resolved(None).unwrap().scope, StructuralTagScope::Always);
@@ -1379,8 +1528,12 @@ mod tests {
         options
     }
 
+    /// Longer than the startup deadline of the options, so that deadline is
+    /// the time budget of `connect`.
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
     async fn connect_error(options: SglangEngineOptions) -> DynamoError {
-        let Err(error) = SglangEngine::connect(options).await else {
+        let Err(error) = super::connect(options, CONNECT_TIMEOUT).await else {
             panic!("the options must be rejected");
         };
         assert_eq!(
@@ -1390,20 +1543,30 @@ mod tests {
         error
     }
 
-    /// The native encoder has no discovery RPCs, so `connect` builds an encode
-    /// worker from its options without contacting the encoder.
+    /// What `connect` makes of the options of an encode worker before it
+    /// waits for the encoder.
+    fn encoder_bootstrap(encoder: SglangEncoderOptions) -> Bootstrap {
+        let options = encoder_options(encoder);
+        options.validate().unwrap();
+        Bootstrap::from_encoder_options(options).unwrap()
+    }
+
+    /// The native encoder has no discovery RPCs, so the worker settings of an
+    /// encode worker come from its options, without contacting the encoder.
     #[tokio::test]
     async fn encode_mode_registers_an_independent_encode_worker_from_its_options() {
-        let (engine, config) = SglangEngine::connect(encoder_options(SglangEncoderOptions {
+        let bootstrap = encoder_bootstrap(SglangEncoderOptions {
             model_path: Some("native-model".into()),
             tokenizer_path: Some("native-tokenizer".into()),
             served_model_name: Some("chat-model".into()),
             advertise_endpoint: None,
-        }))
-        .await
-        .unwrap();
-        assert!(matches!(engine.service, super::NativeService::Encoder(_)));
-        assert_eq!(engine.disaggregation_mode, DisaggregationMode::Encode);
+        });
+        let config = &bootstrap.worker;
+        assert!(matches!(
+            bootstrap.service,
+            super::NativeService::Encoder(_)
+        ));
+        assert_eq!(bootstrap.disaggregation_mode, DisaggregationMode::Encode);
         assert_eq!(config.disaggregation_mode, DisaggregationMode::Encode);
         assert_eq!(config.namespace, "test-namespace");
         assert_eq!(config.component, "encode");
@@ -1412,12 +1575,11 @@ mod tests {
         assert!(matches!(config.model_input, ModelInput::Tokens));
         assert!(!config.route_to_encoder);
 
-        let (_, config) = SglangEngine::connect(encoder_options(SglangEncoderOptions {
+        let config = encoder_bootstrap(SglangEncoderOptions {
             model_path: Some("native-model".into()),
             ..Default::default()
-        }))
-        .await
-        .unwrap();
+        })
+        .worker;
         assert_eq!(config.model_name, "native-model");
         assert!(config.served_model_name.is_none());
     }
@@ -1477,11 +1639,11 @@ mod tests {
                 reported.server.disaggregation_mode = mode.into();
                 reported.deployment.disaggregation_bootstrap_port = Some(4100);
             });
-            match SglangEngine::from_discovered(options, info) {
-                Ok((engine, config)) => {
+            match Bootstrap::from_discovered(options, info) {
+                Ok(bootstrap) => {
                     assert_eq!(mode, "aggregated");
-                    assert!(engine.route_to_encoder);
-                    assert!(config.route_to_encoder);
+                    assert!(bootstrap.route_to_encoder);
+                    assert!(bootstrap.worker.route_to_encoder);
                 }
                 Err(error) => {
                     assert_ne!(mode, "aggregated");
@@ -1499,7 +1661,7 @@ mod tests {
     async fn unrepresentable_startup_deadline_is_rejected_not_a_panic() {
         let mut options = options();
         options.transport.startup_deadline = Duration::MAX;
-        let Err(error) = SglangEngine::connect(options).await else {
+        let Err(error) = super::connect(options, CONNECT_TIMEOUT).await else {
             panic!("a startup deadline past the clock's range must be rejected");
         };
         assert_eq!(
@@ -1515,7 +1677,7 @@ mod tests {
         options.transport.retry_interval = Duration::ZERO;
         // Reaching discovery would retry the fixture's unanswered endpoint
         // without a pause until the startup deadline.
-        let Err(error) = SglangEngine::connect(options).await else {
+        let Err(error) = super::connect(options, CONNECT_TIMEOUT).await else {
             panic!("a zero retry interval must be rejected");
         };
         assert_eq!(
@@ -1527,13 +1689,13 @@ mod tests {
 
     #[test]
     fn discovery_defers_start_time_validation() {
-        // start() reports these where it resolves them, so bootstrap
-        // construction still succeeds.
+        // `connect` reports these where it resolves them, after the
+        // bootstrap, so bootstrap construction still succeeds.
         let info = discovery(|reported| {
             reported.server.port = 65_536;
             reported.deployment.nnodes = 2;
         });
-        SglangEngine::from_discovered(options(), info.clone()).unwrap();
+        Bootstrap::from_discovered(options(), info.clone()).unwrap();
         let port_error = info.http_port.as_ref().unwrap().as_ref().unwrap_err();
         assert!(port_error.to_string().contains("GetServerInfo.port"));
         let kv_error = info.kv_events.as_ref().unwrap_err();
@@ -1542,7 +1704,7 @@ mod tests {
                 .to_string()
                 .contains("multinode deployments require dist_init_addr")
         );
-        // start() reports the KV error when it joins the node's listeners.
+        // `connect` reports the KV error when it joins the node's listeners.
         assert!(node_of(&[info], DisaggregationMode::Aggregated).is_err());
     }
 
@@ -1575,14 +1737,15 @@ mod tests {
         };
         let node = node_of(&[listener(2), listener(3)], DisaggregationMode::Prefill).unwrap();
         assert_eq!(node.global_dp_size, 4);
-        let config = super::build_engine_config(
+        let description = super::build_description(
             &node,
             DisaggregationMode::Prefill,
             Some("prefill.example".into()),
             node.bootstrap_ports[0],
+            WorkerConfig::default(),
         )
         .unwrap();
-        let llm = config.llm.unwrap();
+        let llm = description.tokens.unwrap();
         assert_eq!(
             (llm.data_parallel_start_rank, llm.data_parallel_size),
             (Some(2), Some(2))
@@ -1657,15 +1820,14 @@ mod tests {
             reported.deployment.max_running_requests = Some(32);
         });
         info.served_model_name = Some("public-model".into());
-        let config =
-            build_engine_config(&info, DisaggregationMode::Aggregated, None, None).unwrap();
+        let config = build_description(&info, DisaggregationMode::Aggregated, None, None).unwrap();
         assert_eq!(config.model, "model");
         assert_eq!(config.served_model_name.as_deref(), Some("public-model"));
         assert_eq!(
             config.runtime_data.get("grpc_service"),
             Some(&json!("sglang.api.v1.SglangService"))
         );
-        let llm = config.llm.unwrap();
+        let llm = config.tokens.unwrap();
         assert_eq!(llm.context_length, Some(4096));
         assert_eq!(llm.max_num_batched_tokens, Some(128));
         assert_eq!(llm.max_num_seqs, Some(32));
@@ -1677,21 +1839,21 @@ mod tests {
             reported.server.max_total_num_tokens = Some(512);
         });
         assert_eq!(
-            build_engine_config(&info, DisaggregationMode::Aggregated, None, None)
+            build_description(&info, DisaggregationMode::Aggregated, None, None)
                 .unwrap()
-                .llm
+                .tokens
                 .unwrap()
                 .max_num_batched_tokens,
             Some(512)
         );
-        let llm = build_engine_config(
+        let llm = build_description(
             &discovery(|_| {}),
             DisaggregationMode::Aggregated,
             None,
             None,
         )
         .unwrap()
-        .llm
+        .tokens
         .unwrap();
         assert_eq!(
             (
@@ -1714,7 +1876,7 @@ mod tests {
             (Some("prefill.example"), None),
             (None, Some(8998)),
         ] {
-            let error = build_engine_config(
+            let error = build_description(
                 &discovery(|_| {}),
                 DisaggregationMode::Prefill,
                 host.map(str::to_string),
@@ -1732,14 +1894,14 @@ mod tests {
             DisaggregationMode::Decode,
             DisaggregationMode::Prefill,
         ] {
-            let llm = build_engine_config(
+            let llm = build_description(
                 &discovery(|_| {}),
                 mode,
                 Some("prefill.example".into()),
                 Some(8998),
             )
             .unwrap()
-            .llm
+            .tokens
             .unwrap();
             assert_eq!(
                 llm.bootstrap_host.as_deref(),
@@ -1770,9 +1932,9 @@ mod tests {
         };
         async fn resolve(
             info: EngineInfo,
-        ) -> Result<(Vec<DiscoveredKvEventSource>, EngineConfig), DynamoError> {
+        ) -> Result<(Vec<DiscoveredKvEventSource>, Description), DynamoError> {
             let mut config =
-                build_engine_config(&info, DisaggregationMode::Aggregated, None, None).unwrap();
+                build_description(&info, DisaggregationMode::Aggregated, None, None).unwrap();
             discover_kv_event_sources(&info, &mut config, Instant::now() + Duration::from_secs(1))
                 .await
                 .map(|sources| (sources, config))
@@ -1812,6 +1974,87 @@ mod tests {
         // A single-node engine has no worker group.
         let (_, config) = resolve(discovery(|_| {})).await.unwrap();
         assert!(!config.runtime_data.contains_key(WORKER_GROUP_KEY));
+    }
+
+    /// The last timer of `connect` ends a wait that has no limit of its own, with a classed
+    /// error that has the budget. A `connect` that ends first gives its own result.
+    #[tokio::test]
+    async fn connect_ends_at_its_budget_when_a_wait_has_no_limit_of_its_own() {
+        let budget = Duration::from_millis(30);
+        let started = Instant::now();
+        let endless = std::future::pending::<Result<(), DynamoError>>();
+        let error = end_at(started + budget, budget, endless).await.unwrap_err();
+        assert!(started.elapsed() >= budget);
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::ConnectionTimeout)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("SGLang connect did not end within 30ms"),
+            "{error}"
+        );
+
+        let later = Instant::now() + Duration::from_secs(60);
+        let budget = Duration::from_secs(60);
+        assert_eq!(end_at(later, budget, async { Ok(7) }).await.unwrap(), 7);
+        let own = end_at(later, budget, async {
+            Err::<(), _>(client::invalid_argument("its own error"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            own.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+    }
+
+    /// The lookup of the worker group has the deadline of `connect`. At the deadline the error
+    /// has the class connection timeout, so a host connects again. A wrong rendezvous address
+    /// is a configuration error.
+    #[tokio::test]
+    async fn the_time_limit_of_the_worker_group_lookup_is_not_a_configuration_error() {
+        let two_nodes = |address: &str| {
+            let address = address.to_string();
+            discovery(move |reported| {
+                reported.deployment.nnodes = 2;
+                reported.deployment.dcp_size = 2;
+                reported.deployment.dist_init_addr = Some(address.clone());
+            })
+        };
+        async fn error_at(info: EngineInfo, deadline: Instant) -> DynamoError {
+            let mut description =
+                build_description(&info, DisaggregationMode::Aggregated, None, None).unwrap();
+            discover_kv_event_sources(&info, &mut description, deadline)
+                .await
+                .unwrap_err()
+        }
+
+        let error = error_at(two_nodes("127.0.0.1:2345"), Instant::now()).await;
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::ConnectionTimeout)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("rendezvous DNS startup deadline elapsed"),
+            "{error}"
+        );
+
+        let later = Instant::now() + Duration::from_secs(1);
+        let error = error_at(two_nodes("udp://127.0.0.1:2345"), later).await;
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("dist_init_addr must be a TCP address"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1872,7 +2115,7 @@ mod tests {
             })
         };
         let budget = |info: &EngineInfo| {
-            build_engine_config(info, DisaggregationMode::Aggregated, None, None)
+            build_description(info, DisaggregationMode::Aggregated, None, None)
                 .unwrap()
                 .runtime_data
                 .remove("token_budget")
@@ -1895,7 +2138,7 @@ mod tests {
     #[test]
     fn reasoning_gate_follows_the_engine_reasoning_parser() {
         let gate = |parser: Option<&str>, skip_tokenizer_init: bool| {
-            build_engine_config(
+            build_description(
                 &discovery(|reported| {
                     reported.model.reasoning_parser = parser.map(str::to_string);
                     reported.server.skip_tokenizer_init = skip_tokenizer_init;
@@ -1923,7 +2166,7 @@ mod tests {
     #[test]
     fn token_budget_follows_sglang_auto_truncation() {
         let budget = |context: u32, reserved: u64, truncates: bool| {
-            build_engine_config(
+            build_description(
                 &discovery(|reported| {
                     reported.server.max_context_length = context;
                     reported.server.num_reserved_tokens = reserved;
@@ -1969,7 +2212,7 @@ mod tests {
     #[test]
     fn registration_advertises_enable_eagle_for_eagle_servers() {
         let enable_eagle = |algorithm: Option<&str>| {
-            build_engine_config(
+            build_description(
                 &discovery(|reported| {
                     reported.deployment.speculative_algorithm = algorithm.map(str::to_string);
                     reported.deployment.page_size = Some(256);
@@ -1979,7 +2222,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .llm
+            .tokens
             .unwrap()
             .enable_eagle
         };
@@ -2092,7 +2335,7 @@ mod tests {
 
     #[test]
     fn dcp_registers_logical_kv_block_size() {
-        let config = build_engine_config(
+        let config = build_description(
             &discovery(|reported| {
                 reported.deployment.page_size = Some(64);
                 reported.deployment.dcp_size = 8;
@@ -2103,7 +2346,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let registration = config.llm.unwrap();
+        let registration = config.tokens.unwrap();
 
         assert_eq!(registration.kv_cache_block_size, Some(512));
         assert_eq!(registration.total_kv_blocks, Some(16));
@@ -2111,7 +2354,7 @@ mod tests {
 
     #[test]
     fn publishes_hicache_capacity() {
-        let config = build_engine_config(
+        let config = build_description(
             &discovery(|reported| {
                 reported.deployment.enable_hierarchical_cache = true;
                 reported.deployment.hicache_size = 0;
@@ -2135,7 +2378,7 @@ mod tests {
     #[test]
     fn supports_deepseek_v4_hicache_capacity() {
         let capacity = |architecture: &str, host_total_tokens: Option<u64>| {
-            build_engine_config(
+            build_description(
                 &discovery(|reported| {
                     reported.model.architectures = vec![architecture.to_string()];
                     reported.deployment.enable_hierarchical_cache = true;

@@ -13,9 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use dynamo_backend_common::connection::{Description, Serving, Tokens};
+use dynamo_backend_common::testing::token_call;
 use dynamo_backend_common::{
-    AsyncEngineContext, EngineConfig, ErrorType, GenerateContext, LLMEngine, LLMEngineOutput,
-    OutputOptions, PreprocessedRequest, SamplingOptions, StopConditions,
+    AsyncEngineContext, ErrorType, LLMEngineOutput, OutputOptions, PreprocessedRequest,
+    SamplingOptions, StopConditions,
 };
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
 use futures::StreamExt;
@@ -50,7 +52,7 @@ impl LiveEngine {
 }
 
 /// The model name a request must carry for this registration.
-pub fn served(config: &EngineConfig) -> String {
+pub fn served(config: &Description) -> String {
     config
         .served_model_name
         .clone()
@@ -58,8 +60,11 @@ pub fn served(config: &EngineConfig) -> String {
 }
 
 /// Mocker engine arguments matching what the live engine registered.
-pub fn mocker_engine_args(backend: &str, config: &EngineConfig) -> serde_json::Value {
-    let llm = config.llm.as_ref().expect("live engine registers an LLM");
+pub fn mocker_engine_args(backend: &str, config: &Description) -> serde_json::Value {
+    let llm = config
+        .tokens
+        .as_ref()
+        .expect("live engine registers an LLM");
     serde_json::json!({
         "dp_size": 1,
         "engine": {
@@ -110,19 +115,18 @@ pub struct Completed {
 
 pub type Outcome = Result<Completed, ErrorType>;
 
-async fn generate<E: LLMEngine>(
-    engine: &E,
+async fn generate(
+    engine: &dyn Serving<Tokens>,
     request: PreprocessedRequest,
     ctx: Arc<dyn AsyncEngineContext>,
     abort_after_first: bool,
 ) -> Result<Vec<LLMEngineOutput>, ErrorType> {
     tokio::time::timeout(TIMEOUT, async {
-        let mut stream = engine
-            .generate(request, GenerateContext::new(Arc::clone(&ctx), None))
+        let mut call = token_call(engine, request, ctx)
             .await
             .map_err(|error| error.error_type())?;
         let mut outputs: Vec<LLMEngineOutput> = Vec::new();
-        while let Some(item) = stream.next().await {
+        while let Some(item) = call.stream.next().await {
             if let Some(previous) = outputs.last() {
                 assert!(
                     previous.finish_reason.is_none(),
@@ -132,7 +136,8 @@ async fn generate<E: LLMEngine>(
             }
             let output = item.map_err(|error| error.error_type())?;
             if abort_after_first && outputs.is_empty() {
-                engine.abort(Arc::clone(&ctx)).await;
+                // The abort that the plugin gave for this call, as a host runs it.
+                call.abort().await;
             }
             outputs.push(output);
         }
@@ -288,8 +293,8 @@ fn without_mocker_keys(mut value: Value) -> Value {
 }
 
 /// Registration fields the router, planner and frontend read.
-pub fn registration(config: &EngineConfig) -> Value {
-    let llm = config.llm.as_ref().expect("an LLM registration");
+pub fn registration(config: &Description) -> Value {
+    let llm = config.tokens.as_ref().expect("an LLM registration");
     serde_json::json!({
         "served_model_name": config.served_model_name.is_some(),
         "model_aliases": config.model_aliases.len(),
@@ -309,9 +314,9 @@ pub fn registration(config: &EngineConfig) -> Value {
 }
 
 /// Aggregated scenarios: length, stop tokens, logprobs, prefix cache, abort and rejection.
-pub async fn aggregated<E: LLMEngine>(
+pub async fn aggregated(
     model: &str,
-    engine: &E,
+    engine: &dyn Serving<Tokens>,
     context_length: u32,
     block_size: u32,
 ) -> Vec<(&'static str, Outcome)> {
@@ -407,7 +412,7 @@ pub async fn aggregated<E: LLMEngine>(
 }
 
 /// A prefill-only request and the handoff it returns.
-pub async fn prefill<E: LLMEngine>(model: &str, engine: &E) -> Outcome {
+pub async fn prefill(model: &str, engine: &dyn Serving<Tokens>) -> Outcome {
     let outcome =
         outcome(generate(engine, request(model, 8), context("parity-prefill"), false).await);
     assert!(

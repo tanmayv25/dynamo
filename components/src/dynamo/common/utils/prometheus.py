@@ -495,7 +495,7 @@ class LLMBackendMetrics:
     """Engine-side gauges in the `dynamo_component_` namespace.
 
     Lifecycle gauges that the framework times (cleanup, drain) live
-    Rust-side via `dynamo_backend_common::LifecycleGauges` — they emit
+    Rust-side (`LifecycleGauges` in `lib/backends/common/src/metrics.rs`) — they emit
     regardless of engine opt-in. `model_load_time_seconds` stays here for
     parity with the legacy entry points (both legacy `main.py` and the
     unified bridge populate it).

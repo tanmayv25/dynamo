@@ -1,50 +1,31 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! [`EngineMetrics`] — slim metrics-only handle for [`LLMEngine`](crate::LLMEngine) authors,
-//! plus [`LifecycleGauges`] — framework-owned gauges emitted independently
-//! of engine opt-in (cleanup_time, drain_time, model_load_time).
+//! [`EngineMetrics`]: the metrics handle of the sidecar host for one entry. It has the
+//! labels of the entry. [`LifecycleGauges`]: the gauges that the host owns for each entry
+//! (cleanup_time, drain_time, model_load_time). A plugin does not set them.
 //!
-//! `Worker` constructs an `EngineMetrics` from the endpoint's
-//! [`MetricsHierarchy`] and hands it to the engine via
-//! [`LLMEngine::setup_metrics`](crate::LLMEngine::setup_metrics). Engines never see the full `Endpoint` —
-//! only the surface needed to bridge a foreign registry into the runtime's
-//! `/metrics` output via [`EngineMetrics::add_expfmt_callback`].
+//! `Worker` makes an `EngineMetrics` from the [`MetricsHierarchy`] of the endpoint and from
+//! the model id and the served name of the entry, and makes the lifecycle gauges with it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use dynamo_runtime::metrics::{
-    MetricsHierarchy, PrometheusExpositionFormatCallback, create_metric, prometheus_names::labels,
-};
+use dynamo_runtime::metrics::{MetricsHierarchy, create_metric, prometheus_names::labels};
 
 use crate::error::{BackendError, DynamoError, ErrorType};
 
-/// Metrics handle passed to [`LLMEngine::setup_metrics`](crate::LLMEngine::setup_metrics).
-/// Not `Clone` — engines should retain returned instruments, not this object.
-pub struct EngineMetrics {
+/// A metrics hierarchy with the labels of one entry. Not `Clone`: keep the instruments that
+/// are made with it, not this object.
+pub(crate) struct EngineMetrics {
     hierarchy: Arc<dyn MetricsHierarchy>,
     auto_labels: Arc<HashMap<String, String>>,
 }
 
 impl EngineMetrics {
-    /// Wrap a hierarchy without a model identity. Auto-labels omit
-    /// `model` / `model_name`.
-    pub fn from_hierarchy<H>(hierarchy: H) -> Self
-    where
-        H: MetricsHierarchy + 'static,
-    {
-        let arc: Arc<dyn MetricsHierarchy> = Arc::new(hierarchy);
-        let labels = compute_auto_labels(&*arc, None, None);
-        Self {
-            hierarchy: arc,
-            auto_labels: Arc::new(labels),
-        }
-    }
-
     /// Wrap a hierarchy plus a model identity: the model id, and the served
     /// name that the engine reports, if it reports one.
-    pub fn with_model<H>(hierarchy: H, model: &str, served_model_name: Option<&str>) -> Self
+    pub(crate) fn with_model<H>(hierarchy: H, model: &str, served_model_name: Option<&str>) -> Self
     where
         H: MetricsHierarchy + 'static,
     {
@@ -56,22 +37,14 @@ impl EngineMetrics {
         }
     }
 
-    /// Borrow the underlying hierarchy. Exposed for the FFI bridge.
-    pub fn hierarchy(&self) -> &Arc<dyn MetricsHierarchy> {
+    /// The hierarchy that the instruments are made in.
+    pub(crate) fn hierarchy(&self) -> &Arc<dyn MetricsHierarchy> {
         &self.hierarchy
     }
 
-    /// Precomputed auto-labels for the FFI bridge.
-    pub fn auto_labels(&self) -> &Arc<HashMap<String, String>> {
+    /// The labels of the entry: the levels of the hierarchy, the worker id, and the model.
+    pub(crate) fn auto_labels(&self) -> &Arc<HashMap<String, String>> {
         &self.auto_labels
-    }
-
-    /// Register a scrape callback for a foreign Prometheus registry.
-    /// Auto-labels are not injected — the callback owns its own labelling.
-    pub fn add_expfmt_callback(&self, callback: PrometheusExpositionFormatCallback) {
-        self.hierarchy
-            .get_metrics_registry()
-            .add_expfmt_callback(callback);
     }
 }
 
@@ -101,12 +74,12 @@ fn gauge_err(name: &str, e: anyhow::Error) -> DynamoError {
         .build()
 }
 
-/// Framework-owned lifecycle gauges. Emitted by `Worker` independent of
-/// the engine — operators see cleanup/drain timing + model load time in
-/// `/metrics` regardless of engine opt-in. The gauge names land in the
+/// The lifecycle gauges of the sidecar host. `Worker` emits them for each
+/// entry, with no part of the plugin: operators see the close and drain
+/// timing and the connect time in `/metrics`. The gauge names land in the
 /// `dynamo_component_*` namespace via the runtime's
 /// `build_component_metric_name`.
-pub struct LifecycleGauges {
+pub(crate) struct LifecycleGauges {
     cleanup_time_seconds: prometheus::Gauge,
     drain_time_seconds: prometheus::Gauge,
     #[allow(dead_code)]
@@ -117,7 +90,10 @@ impl LifecycleGauges {
     /// Construct + register the three lifecycle gauges. `model_load_time`
     /// is seeded with the time that `connect` took; cleanup and
     /// drain start at 0 and are populated during shutdown.
-    pub fn new(metrics: &EngineMetrics, model_load_time_seconds: f64) -> Result<Self, DynamoError> {
+    pub(crate) fn new(
+        metrics: &EngineMetrics,
+        model_load_time_seconds: f64,
+    ) -> Result<Self, DynamoError> {
         let labels = const_labels(metrics);
         let hierarchy = metrics.hierarchy().as_ref();
         let build = |name: &str, help: &str| {
@@ -127,16 +103,16 @@ impl LifecycleGauges {
         let cleanup = build(
             "cleanup_time_seconds",
             "Time spent releasing engine resources during shutdown. Set \
-             by the framework once after engine.cleanup() returns.",
+             by the framework once after the close of the engine connection returns.",
         )?;
         let drain = build(
             "drain_time_seconds",
-            "Time spent draining in-flight work before cleanup. Stays at \
-             0 for engines without a drain hook.",
+            "Time spent draining in-flight work before the engine connection is closed. \
+             Stays at 0 for a worker that is not a prefill worker.",
         )?;
         let model_load = build(
             "model_load_time_seconds",
-            "Time engine.start() took to return. Set once at Worker setup.",
+            "Time the connect to the engine took to return. Set once at Worker setup.",
         )?;
         model_load.set(model_load_time_seconds);
         Ok(Self {
@@ -148,132 +124,14 @@ impl LifecycleGauges {
 
     /// Record cleanup latency. `Worker` calls this exactly once during
     /// shutdown after `close` of the connection returns.
-    pub fn observe_cleanup_time(&self, seconds: f64) {
+    pub(crate) fn observe_cleanup_time(&self, seconds: f64) {
         self.cleanup_time_seconds.set(seconds);
     }
 
     /// Record drain latency. `Worker` calls this exactly once during
     /// graceful shutdown after the prefill drain wait returns.
-    pub fn observe_drain_time(&self, seconds: f64) {
+    pub(crate) fn observe_drain_time(&self, seconds: f64) {
         self.drain_time_seconds.set(seconds);
-    }
-}
-
-/// Framework-owned per-rank engine gauges in the `dynamo_component_*`
-/// namespace. Written by [`crate::snapshot_publisher::SnapshotPublisher`]
-/// on every engine push — no GIL acquisition, no tokio poll task, just
-/// atomic stores into the runtime's `MetricsRegistry`.
-///
-/// Replaces the previous Python `LLMBackendMetrics` registry on the
-/// unified path. Legacy entry points still use the Python class for
-/// their own `dynamo_component_*` surface; the two registries never
-/// share a process.
-pub struct ComponentGauges {
-    total_blocks: prometheus::IntGaugeVec,
-    gpu_cache_usage_percent: prometheus::GaugeVec,
-    kv_cache_hit_rate: prometheus::GaugeVec,
-}
-
-impl ComponentGauges {
-    /// `dp_ranks` seeds per-rank child gauges at zero so empty `GaugeVec`
-    /// families still render — the prometheus text encoder skips families
-    /// with zero children. `kv_cache_hit_rate` is intentionally not
-    /// seeded (tri-state: None = no data).
-    pub fn new(metrics: &EngineMetrics, dp_ranks: &[u32]) -> Result<Self, DynamoError> {
-        let const_label_values = const_labels(metrics);
-        let hierarchy = metrics.hierarchy().as_ref();
-        let build_int = |name: &str, help: &str| {
-            create_metric::<prometheus::IntGaugeVec, _>(
-                hierarchy,
-                name,
-                help,
-                &const_label_values,
-                None,
-                Some(&["dp_rank"]),
-            )
-            .map_err(|e| gauge_err(name, e))
-        };
-        let build_f64 = |name: &str, help: &str| {
-            create_metric::<prometheus::GaugeVec, _>(
-                hierarchy,
-                name,
-                help,
-                &const_label_values,
-                None,
-                Some(&["dp_rank"]),
-            )
-            .map_err(|e| gauge_err(name, e))
-        };
-        let total_blocks = build_int(
-            "total_blocks",
-            "Total number of KV cache blocks available on the worker.",
-        )?;
-        let gpu_cache_usage_percent = build_f64(
-            "gpu_cache_usage_percent",
-            "GPU cache usage as a percentage (0.0-1.0).",
-        )?;
-        let kv_cache_hit_rate = build_f64(
-            "kv_cache_hit_rate",
-            "Prefix cache hit rate (0.0-1.0). Portable across engines.",
-        )?;
-        for &rank in dp_ranks {
-            let r = rank.to_string();
-            total_blocks.with_label_values(&[&r]).set(0);
-            gpu_cache_usage_percent.with_label_values(&[&r]).set(0.0);
-        }
-        Ok(Self {
-            total_blocks,
-            gpu_cache_usage_percent,
-            kv_cache_hit_rate,
-        })
-    }
-
-    /// Apply a snapshot to the per-rank gauges. Atomic stores; safe to
-    /// call concurrently from multiple engine threads as long as each
-    /// targets a distinct `dp_rank`.
-    pub fn update(&self, snap: &crate::engine::ComponentSnapshot) {
-        let rank = snap.dp_rank.to_string();
-        self.total_blocks
-            .with_label_values(&[&rank])
-            .set(snap.kv_total_blocks as i64);
-        self.gpu_cache_usage_percent
-            .with_label_values(&[&rank])
-            .set(snap.gpu_cache_usage as f64);
-        // hit_rate is tri-state: None means "no data yet / no prefix
-        // cache" — skip the gauge update entirely. 0.0 is a legitimate
-        // measurement (no hits) and DOES write.
-        if let Some(hr) = snap.kv_cache_hit_rate {
-            self.kv_cache_hit_rate
-                .with_label_values(&[&rank])
-                .set(hr as f64);
-        }
-    }
-}
-
-/// Standalone hierarchy for tests — no parent, no DRT, no connection_id.
-#[cfg(any(test, feature = "testing"))]
-#[derive(Default)]
-pub struct TestHierarchy {
-    registry: dynamo_runtime::metrics::MetricsRegistry,
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl TestHierarchy {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl MetricsHierarchy for TestHierarchy {
-    fn basename(&self) -> String {
-        "test".to_string()
-    }
-    fn parent_hierarchies(&self) -> Vec<&dyn MetricsHierarchy> {
-        Vec::new()
-    }
-    fn get_metrics_registry(&self) -> &dynamo_runtime::metrics::MetricsRegistry {
-        &self.registry
     }
 }
 
@@ -320,6 +178,30 @@ fn compute_auto_labels(
 mod tests {
     use super::*;
 
+    /// Standalone hierarchy for tests — no parent, no DRT, no connection_id.
+    #[derive(Default)]
+    struct TestHierarchy {
+        registry: dynamo_runtime::metrics::MetricsRegistry,
+    }
+
+    impl TestHierarchy {
+        fn new() -> Self {
+            Self::default()
+        }
+    }
+
+    impl MetricsHierarchy for TestHierarchy {
+        fn basename(&self) -> String {
+            "test".to_string()
+        }
+        fn parent_hierarchies(&self) -> Vec<&dyn MetricsHierarchy> {
+            Vec::new()
+        }
+        fn get_metrics_registry(&self) -> &dynamo_runtime::metrics::MetricsRegistry {
+            &self.registry
+        }
+    }
+
     #[test]
     fn with_model_populates_model_labels() {
         let labels =
@@ -338,18 +220,6 @@ mod tests {
             .clone();
         assert!(!labels.contains_key("model"));
         assert!(!labels.contains_key("model_name"));
-    }
-
-    #[test]
-    fn add_expfmt_callback_appears_in_combined_scrape() {
-        let m = EngineMetrics::from_hierarchy(TestHierarchy::new());
-        m.add_expfmt_callback(Arc::new(|| Ok("# external metric\n".to_string())));
-        let text = m
-            .hierarchy()
-            .get_metrics_registry()
-            .prometheus_expfmt_combined()
-            .expect("expfmt");
-        assert!(text.contains("# external metric"));
     }
 
     /// Multi-level test hierarchy. Mirrors production's

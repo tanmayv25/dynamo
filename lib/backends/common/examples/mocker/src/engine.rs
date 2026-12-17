@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Mocker backend — wraps `dynamo-mocker`'s scheduler core in the
-//! [`LLMEngine`] contract.
+//! Mocker backend — wraps `dynamo-mocker`'s scheduler core in an engine
+//! plugin of the connection interface of `dynamo-backend-common`.
+//!
+//! The engine is in this process. [`MockerPlugin::connect`] starts one
+//! scheduler and gives a connection with one tokens entry. The connection
+//! owns the scheduler: `close`, or the drop of the connection, stops it.
 //!
 //! A single scheduler drives every in-flight request: each forward
 //! pass emits one token per active sequence, paced by the mocker's
@@ -13,32 +17,32 @@
 //!
 //! What is *not* modelled here: KV-event publishing, forward-pass
 //! metrics, disaggregated-serving bootstrap. Those live in
-//! `lib/mocker/engine/src/lib.rs` (`dynamo-mocker-engine`) and need a `Component` handle that
-//! `LLMEngine::start()` does not expose today; they will land with a
-//! future trait extension. Use the planner/router-facing mocker if
-//! you need the event plane.
+//! `lib/mocker/engine/src/lib.rs` (`dynamo-mocker-engine`). Use the
+//! planner/router-facing mocker if you need the event plane.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
 use dynamo_backend_common::CommonArgs;
+use dynamo_backend_common::connection::{
+    CallContext, Description, EngineConnection, EnginePlugin, EngineTarget, Entry, EntryList,
+    EntryServing, HostKind, ItemStream, KvEventSource, ReplyStream, Serving, Shapes,
+    TokenDescription, TokenHead, TokenInput, Tokens,
+};
 use dynamo_backend_common::error::{engine_shutdown, invalid_argument};
 use dynamo_backend_common::{
-    AsyncEngineContext, ComponentSnapshot, DisaggregationMode, DynamoError, EngineConfig,
-    GenerateContext, HEALTH_CHECK_KEY, KvEventSource, LLMEngine, LLMEngineOutput,
-    LLMEngineOutputExt, LlmRegistration, MetricsBindings, MetricsCtx, PreprocessedRequest,
-    SnapshotPublisher, TopLogprob, WorkerConfig, chunk, usage,
+    DisaggregationMode, DynamoError, LLMEngineOutput, LLMEngineOutputExt, TopLogprob, WorkerConfig,
+    chunk, usage,
 };
 use dynamo_mocker::common::protocols::{
     DirectRequest, EngineType, FpmPublisher, KvEventPublishers, MockerConfig, OutputSignal,
 };
 use dynamo_mocker::engine::create_engine;
 use dynamo_mocker::scheduler::SchedulerHandle;
-use futures::stream::BoxStream;
 use rand::Rng;
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -85,7 +89,7 @@ fn stamp_synthetic_logprobs(output: &mut LLMEngineOutput, token_id: u32, top_k: 
 #[derive(clap::Parser, Debug)]
 #[command(
     name = env!("CARGO_BIN_NAME"),
-    about = "Dynamo mocker backend — serves the dynamo-mocker scheduler through the backend-common LLMEngine trait."
+    about = "Dynamo mocker backend — serves the dynamo-mocker scheduler through the backend-common engine connection interface."
 )]
 struct Args {
     #[command(flatten)]
@@ -145,107 +149,38 @@ fn build_engine_args(args: &Args) -> Result<MockerConfig, DynamoError> {
     MockerConfig::from_value(config).map_err(|e| invalid_argument(format!("mocker args: {e}")))
 }
 
-/// Per-request state held by the engine for as long as the request is
-/// in flight. `tx` receives per-forward-pass signals from the shared
-/// dispatcher; `ctx` lets `cleanup()` signal the stream to terminate
-/// cleanly (yielding a `Cancelled` terminal) instead of racing the
-/// channel-drop path.
+/// Per-request state held by the serving object for as long as the
+/// request is in flight. `tx` receives per-forward-pass signals from the
+/// shared dispatcher.
 struct ActiveEntry {
     tx: mpsc::UnboundedSender<OutputSignal>,
-    ctx: Arc<dyn AsyncEngineContext>,
 }
 
 /// Removes the request's entry from the active-requests map on any stream
-/// exit path — natural completion, cancellation, or an early drop. Also
-/// releases the synthetic block accounting so `kv_used_blocks` tracks the
-/// in-flight set rather than monotonically growing.
+/// exit path — natural completion, cancellation, or an early drop.
 struct ActiveRequestGuard {
     uuid: Uuid,
     active: Arc<DashMap<Uuid, ActiveEntry>>,
-    kv_used_blocks: Arc<AtomicU64>,
-    blocks_held: u64,
 }
 
 impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
         self.active.remove(&self.uuid);
-        if self.blocks_held > 0 {
-            self.kv_used_blocks
-                .fetch_sub(self.blocks_held, Ordering::Relaxed);
-        }
     }
 }
 
-/// Background poll task that pushes the mocker's synthetic
-/// `kv_used_blocks` into the `SnapshotPublisher` every 100 ms. Real
-/// engines push from their natural stat-logger event surface; the
-/// mocker has none, so we approximate with a poll loop spawned during
-/// `setup_metrics::on_publisher_ready`.
-fn spawn_mocker_snapshot_loop(
-    publisher: Arc<SnapshotPublisher>,
-    kv_used_blocks: Arc<AtomicU64>,
-    cancel: CancellationToken,
-) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = ticker.tick() => {
-                    publisher.publish(DP_RANK, ComponentSnapshot {
-                        kv_used_blocks: kv_used_blocks.load(Ordering::Relaxed),
-                        kv_total_blocks: 0,
-                        gpu_cache_usage: 0.0,
-                        kv_cache_hit_rate: None,
-                        dp_rank: DP_RANK,
-                    });
-                }
-            }
-        }
-    });
-}
-
-pub struct MockerBackend {
+/// The plugin of the mocker example. Its engine is in this process, so it
+/// supports the sidecar host only, and each `connect` starts a scheduler of
+/// its own.
+pub struct MockerPlugin {
     model_name: String,
     context_length: u32,
     engine_args: MockerConfig,
-    /// Disaggregation role, observed in `generate()` to switch between the
-    /// aggregated path and the simulated prefill / decode handshake.
-    disaggregation_mode: DisaggregationMode,
-    cancel: CancellationToken,
-    active: Arc<DashMap<Uuid, ActiveEntry>>,
-    request_tx: OnceCell<mpsc::UnboundedSender<DirectRequest>>,
-    /// Held for its lifetime side-effect only: the scheduler's internal
-    /// `CancelGuard` fires on drop, so keeping the handle alive keeps
-    /// the scheduler tasks running for the engine's lifetime.
-    #[allow(dead_code)]
-    scheduler: OnceCell<Box<dyn SchedulerHandle>>,
-    /// Synthetic KV-block accounting. Bumped per request in `generate()`
-    /// so the metrics snapshot reports a non-trivial load number.
-    /// Real engines would source this from their scheduler.
-    kv_used_blocks: Arc<AtomicU64>,
 }
 
-impl MockerBackend {
-    fn new(
-        model_name: String,
-        context_length: u32,
-        engine_args: MockerConfig,
-        disaggregation_mode: DisaggregationMode,
-    ) -> Self {
-        MockerBackend {
-            model_name,
-            context_length,
-            engine_args,
-            disaggregation_mode,
-            cancel: CancellationToken::new(),
-            active: Arc::new(DashMap::new()),
-            request_tx: OnceCell::new(),
-            scheduler: OnceCell::new(),
-            kv_used_blocks: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
+impl MockerPlugin {
+    /// Parse the command line into the plugin and the worker settings of
+    /// its target.
     pub fn from_args(argv: Option<Vec<String>>) -> Result<(Self, WorkerConfig), DynamoError> {
         let args = match argv {
             Some(a) => <Args as clap::Parser>::try_parse_from(a),
@@ -263,12 +198,11 @@ impl MockerBackend {
                 args.common.dyn_reasoning_parser.clone(),
             )
         };
-        let engine = Self::new(
-            args.model_name.clone(),
-            args.context_length,
+        let plugin = MockerPlugin {
+            model_name: args.model_name.clone(),
+            context_length: args.context_length,
             engine_args,
-            disaggregation_mode,
-        );
+        };
         let structural_tag = args.common.structural_tag(false);
         let config = WorkerConfig {
             model_name: args.model_path,
@@ -278,55 +212,47 @@ impl MockerBackend {
             structural_tag,
             ..args.common.worker_config()
         };
-        Ok((engine, config))
+        Ok((plugin, config))
     }
-}
 
-#[async_trait]
-impl LLMEngine for MockerBackend {
-    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-        // Reject double-start BEFORE calling `create_engine`. The
-        // scheduler's internal `CancelGuard` fires `self.cancel.cancel()`
-        // on drop, so if we create a second scheduler and then error
-        // out, dropping it would kill the first one too.
-        if self.scheduler.initialized() {
-            return Err(engine_shutdown("mocker backend already started"));
-        }
-
+    /// Start a scheduler and give the connection that serves it. The role
+    /// of the entry is the disaggregation mode of `worker`, so the serving
+    /// object and the registration of the host cannot disagree.
+    ///
+    /// It is not async, so a host cannot drop `connect` between the spawn
+    /// of the dispatcher task and the return of the connection that stops
+    /// it.
+    fn open(&self, worker: WorkerConfig) -> Result<MockerConnection, DynamoError> {
+        let cancel = CancellationToken::new();
         let (output_tx, mut output_rx) = mpsc::unbounded_channel::<Vec<OutputSignal>>();
         let scheduler = create_engine(
             self.engine_args.clone(),
             DP_RANK,
             Some(output_tx),
             KvEventPublishers::default(),
-            Some(self.cancel.clone()),
+            Some(cancel.clone()),
             FpmPublisher::default(),
         )
         .map_err(|error| engine_shutdown(format!("failed to start Mocker scheduler: {error:#}")))?;
 
-        // The `initialized()` check + these `set()` calls are not atomic,
-        // so concurrent `start()` callers could both pass the check and
-        // race here. The Worker framework calls `start()` exactly once,
-        // which is the contract we rely on. We still map `set()` errors
-        // to a well-typed error instead of unwrapping.
-        self.request_tx
-            .set(scheduler.request_sender())
-            .map_err(|_| engine_shutdown("mocker backend already started"))?;
-        self.scheduler
-            .set(scheduler)
-            .map_err(|_| engine_shutdown("mocker backend already started"))?;
+        let serving = Arc::new(MockerServing {
+            disaggregation_mode: worker.disaggregation_mode,
+            request_tx: scheduler.request_sender(),
+            active: Arc::new(DashMap::new()),
+            stop: cancel.clone(),
+        });
 
         // Fan-out: the scheduler emits one batch per forward pass; each
         // signal carries the per-request uuid so we route it to the
         // matching stream. `biased` ensures shutdown wins over pending
         // batches so we stop forwarding once cancel fires.
-        let active = self.active.clone();
-        let cancel = self.cancel.clone();
+        let active = serving.active.clone();
+        let dispatcher_cancel = cancel.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => break,
+                    _ = dispatcher_cancel.cancelled() => break,
                     batch = output_rx.recv() => {
                         let Some(batch) = batch else { break };
                         for signal in batch {
@@ -347,41 +273,147 @@ impl LLMEngine for MockerBackend {
             "mocker backend started"
         );
 
-        Ok(EngineConfig {
-            model: self.model_name.clone(),
-            served_model_name: Some(self.model_name.clone()),
-            model_aliases: Vec::new(),
-            runtime_data: Default::default(),
-            llm: Some(LlmRegistration {
-                context_length: Some(self.context_length),
-                kv_cache_block_size: Some(self.engine_args.block_size as u32),
-                total_kv_blocks: Some(self.engine_args.num_gpu_blocks as u64),
-                max_num_seqs: (self.engine_args.max_num_seqs != usize::MAX)
-                    .then_some(self.engine_args.max_num_seqs as u64),
-                max_num_batched_tokens: (self.engine_args.max_num_batched_tokens != usize::MAX)
-                    .then_some(self.engine_args.max_num_batched_tokens as u64),
-                max_gpu_lora_count: None,
-                data_parallel_size: None,
-                data_parallel_start_rank: None,
-                enable_eagle: false,
-                // Mocker has no real KV transport, so it never advertises a
-                // bootstrap address.
-                bootstrap_host: None,
-                bootstrap_port: None,
-            }),
+        let mut description = Description::new(self.model_name.clone(), worker);
+        description.served_model_name = Some(self.model_name.clone());
+        description.shapes = Shapes::ONE_IN_MANY_OUT;
+        description.tokens = Some(TokenDescription {
+            context_length: Some(self.context_length),
+            kv_cache_block_size: Some(self.engine_args.block_size as u32),
+            total_kv_blocks: Some(self.engine_args.num_gpu_blocks as u64),
+            max_num_seqs: (self.engine_args.max_num_seqs != usize::MAX)
+                .then_some(self.engine_args.max_num_seqs as u64),
+            max_num_batched_tokens: (self.engine_args.max_num_batched_tokens != usize::MAX)
+                .then_some(self.engine_args.max_num_batched_tokens as u64),
+            max_gpu_lora_count: None,
+            data_parallel_size: None,
+            data_parallel_start_rank: None,
+            enable_eagle: false,
+            // Mocker has no real KV transport, so it never advertises a
+            // bootstrap address.
+            bootstrap_host: None,
+            bootstrap_port: None,
+        });
+
+        // One Push source for KV events. Its `on_ready` is a no-op — the
+        // mocker's scheduler doesn't emit real KV events. Real Rust engines
+        // would start a polling thread here that calls `publisher.publish`
+        // directly.
+        let entry =
+            Entry::new(description, EntryServing::Tokens(serving.clone())).with_kv_events(vec![
+                KvEventSource::Push {
+                    on_ready: Box::new(|_publisher| Ok(())),
+                    dp_rank: DP_RANK,
+                },
+            ]);
+
+        Ok(MockerConnection {
+            entries: EntryList::new(vec![entry]),
+            serving,
+            _scheduler: scheduler,
+            released: AtomicBool::new(false),
         })
     }
+}
 
-    async fn generate(
+#[async_trait]
+impl EnginePlugin for MockerPlugin {
+    fn hosts(&self) -> &[HostKind] {
+        &[HostKind::Sidecar]
+    }
+
+    async fn connect(
         &self,
-        request: PreprocessedRequest,
-        ctx: GenerateContext,
-    ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
-        let request_tx = self
-            .request_tx
-            .get()
-            .ok_or_else(|| engine_shutdown("generate called before start"))?
-            .clone();
+        target: &EngineTarget,
+    ) -> Result<Box<dyn EngineConnection>, DynamoError> {
+        Ok(Box::new(self.open(target.worker.clone())?))
+    }
+}
+
+/// One scheduler and the entry that it serves. The engine is in this
+/// process and has no loss to report, so `lost` never resolves.
+struct MockerConnection {
+    entries: EntryList,
+    /// The serving object of the entry. The release fires its `stop`
+    /// token, which the scheduler and the dispatcher also have.
+    serving: Arc<MockerServing>,
+    /// Held for its lifetime side-effect only: the scheduler's internal
+    /// `CancelGuard` fires on drop, so keeping the handle alive keeps
+    /// the scheduler tasks running for the connection's lifetime.
+    _scheduler: Box<dyn SchedulerHandle>,
+    released: AtomicBool,
+}
+
+impl MockerConnection {
+    /// Stop the scheduler and the dispatcher, and end the in-flight
+    /// streams. It runs one time: at `close`, or at the drop of a
+    /// connection that the host did not close.
+    fn release(&self) {
+        if self.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // The scheduler and the dispatcher stop, and each open stream
+        // selects on this token and ends with a `Cancelled` terminal. The
+        // context of a call is the host's: the release does not stop it.
+        self.serving.stop.cancel();
+        tracing::info!("mocker backend: cleanup invoked");
+    }
+}
+
+#[async_trait]
+impl EngineConnection for MockerConnection {
+    fn entries(&self) -> Vec<Entry> {
+        self.entries.take()
+    }
+
+    async fn close(&self) {
+        self.release();
+    }
+}
+
+impl Drop for MockerConnection {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The serving object of the entry: it queues each call on the scheduler
+/// of its connection.
+struct MockerServing {
+    /// Disaggregation role, observed in `call` to switch between the
+    /// aggregated path and the simulated prefill / decode handshake.
+    disaggregation_mode: DisaggregationMode,
+    request_tx: mpsc::UnboundedSender<DirectRequest>,
+    active: Arc<DashMap<Uuid, ActiveEntry>>,
+    /// Fires at the release of the connection. Each open stream then ends
+    /// with a `Cancelled` terminal.
+    stop: CancellationToken,
+}
+
+#[async_trait]
+impl Serving<Tokens> for MockerServing {
+    async fn call(
+        &self,
+        head: TokenHead,
+        mut input: ItemStream<TokenInput>,
+        ctx: CallContext,
+    ) -> Result<((), ReplyStream<LLMEngineOutput>), DynamoError> {
+        let request = head.join_first(&mut input).await?;
+
+        // The abort of the call only logs. The stream body's `biased`
+        // select on `ctx.stopped()` drives the user-visible cancellation
+        // — it yields `Cancelled` and the request is removed from
+        // `self.active` via the guard's Drop.
+        //
+        // Scheduler-side: there is no abort API on `SchedulerHandle`, so
+        // the mocker scheduler will continue spending simulated compute
+        // on this uuid until max_output_tokens.
+        let abort_ctx = ctx.inner_arc();
+        ctx.on_abort(move || {
+            let ctx = abort_ctx.clone();
+            async move {
+                tracing::debug!(request_id = ctx.id(), "mocker backend: abort requested");
+            }
+        });
 
         // Decode workers must receive prefill_result from the prefill peer
         // (the frontend's PrefillRouter forwards it). The mocker doesn't
@@ -417,15 +449,18 @@ impl LLMEngine for MockerBackend {
         // requires max_output_tokens >= 1. (Prefill always raises the floor
         // to 1, so this branch is unreachable when in prefill mode.)
         if max_output_tokens == 0 {
-            return Ok(Box::pin(async_stream::stream! {
-                // Honour cancellation even on this fast path so the
-                // terminal's finish_reason reflects what the client asked for.
-                if ctx.is_stopped() {
-                    yield Ok(LLMEngineOutput::cancelled().with_usage(usage(prompt_len, 0)));
-                } else {
-                    yield Ok(LLMEngineOutput::length().with_usage(usage(prompt_len, 0)));
-                }
-            }));
+            return Ok((
+                (),
+                Box::pin(async_stream::stream! {
+                    // Honour cancellation even on this fast path so the
+                    // terminal's finish_reason reflects what the client asked for.
+                    if ctx.is_stopped() {
+                        yield Ok(LLMEngineOutput::cancelled().with_usage(usage(prompt_len, 0)));
+                    } else {
+                        yield Ok(LLMEngineOutput::length().with_usage(usage(prompt_len, 0)));
+                    }
+                }),
+            ));
         }
 
         let direct = DirectRequest {
@@ -438,38 +473,21 @@ impl LLMEngine for MockerBackend {
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel::<OutputSignal>();
-        self.active.insert(
-            uuid,
-            ActiveEntry {
-                tx,
-                ctx: ctx.inner_arc(),
-            },
-        );
+        self.active.insert(uuid, ActiveEntry { tx });
 
         // Install the guard before enqueueing so a closed compatibility lane
         // also releases the active entry.
-        let mut guard = ActiveRequestGuard {
+        let guard = ActiveRequestGuard {
             uuid,
             active: self.active.clone(),
-            kv_used_blocks: self.kv_used_blocks.clone(),
-            blocks_held: 0,
         };
 
-        if request_tx.send(direct).is_err() {
+        if self.request_tx.send(direct).is_err() {
             return Err(engine_shutdown("scheduler is not accepting requests"));
         }
 
-        // Synthetic per-request block accounting: each request claims its
-        // prompt blocks for the duration of generation. Released by the
-        // guard's Drop. Demonstrates the metrics-publish path without
-        // depending on the scheduler exposing real KV usage.
-        let block_size = self.engine_args.block_size.max(1) as u32;
-        let blocks_held = prompt_len.div_ceil(block_size) as u64;
-        self.kv_used_blocks
-            .fetch_add(blocks_held, Ordering::Relaxed);
-        guard.blocks_held = blocks_held;
-
-        Ok(Box::pin(async_stream::stream! {
+        let stop = self.stop.clone();
+        let stream = async_stream::stream! {
             let _guard = guard;
             let mut generated: u32 = 0;
 
@@ -479,16 +497,21 @@ impl LLMEngine for MockerBackend {
                 //   1. Prefer cancellation over a pending signal: if
                 //      both arms are ready, yield `Cancelled` instead of
                 //      one more token.
-                //   2. Cleanup ordering: `cleanup()` fires
-                //      `ctx.stop_generating()` and then lets `self.active`
-                //      drop (closing `tx`). A stream polled after that
-                //      sees both `ctx.stopped()` ready AND
-                //      `rx.recv() -> None`; biased picks `stopped()`, so
-                //      we yield `Cancelled` instead of the spurious
-                //      "channel closed before completion" error.
+                //   2. Release ordering: the release of the connection
+                //      fires `stop`, which also stops the scheduler. A
+                //      stream polled after that can see both `stop` ready
+                //      AND a signal or `rx.recv() -> None`; biased picks
+                //      `stop`, so we yield `Cancelled` instead of one
+                //      more token or the spurious "channel closed before
+                //      completion" error.
                 tokio::select! {
                     biased;
                     _ = ctx.stopped() => {
+                        yield Ok(LLMEngineOutput::cancelled()
+                            .with_usage(usage(prompt_len, generated)));
+                        break;
+                    }
+                    _ = stop.cancelled() => {
                         yield Ok(LLMEngineOutput::cancelled()
                             .with_usage(usage(prompt_len, generated)));
                         break;
@@ -543,122 +566,84 @@ impl LLMEngine for MockerBackend {
                     }
                 }
             }
-        }))
-    }
-
-    async fn abort(&self, ctx: Arc<dyn AsyncEngineContext>) {
-        // The stream body's `biased` select on `ctx.stopped()` drives
-        // the user-visible cancellation — it yields `Cancelled` and the
-        // request is removed from `self.active` via the guard's Drop.
-        //
-        // Scheduler-side: there is no abort API on `SchedulerHandle`
-        // today, so the mocker scheduler will continue spending
-        // simulated compute on this uuid until max_output_tokens.
-        // Future cleanup will need an abort hook in `dynamo-mocker`.
-        tracing::debug!(request_id = ctx.id(), "mocker backend: abort requested");
-    }
-
-    /// One Push source for KV events plus one Snapshot source for
-    /// metrics. The Push `on_ready` is a no-op — the mocker's scheduler
-    /// doesn't emit real KV events. Real Rust engines would start a
-    /// polling thread here that calls `publisher.publish` directly.
-    /// Metrics report a synthetic `kv_used_blocks` derived from
-    /// per-request prompt-block counts maintained in `generate()`.
-    async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
-        Ok(vec![KvEventSource::Push {
-            on_ready: Box::new(|_publisher| Ok(())),
-            dp_rank: DP_RANK,
-        }])
-    }
-
-    async fn setup_metrics(&self, _ctx: MetricsCtx<'_>) -> Result<MetricsBindings, DynamoError> {
-        let kv_used_blocks = self.kv_used_blocks.clone();
-        let cancel = self.cancel.clone();
-        Ok(MetricsBindings {
-            dp_ranks: vec![DP_RANK],
-            on_publisher_ready: Some(Box::new(move |publisher| {
-                spawn_mocker_snapshot_loop(publisher, kv_used_blocks, cancel);
-                Ok(())
-            })),
-        })
-    }
-
-    async fn health_check_payload(&self) -> Result<Option<serde_json::Value>, DynamoError> {
-        let mut payload = serde_json::json!({
-            "token_ids": [1],
-            "stop_conditions": {"max_tokens": 1, "ignore_eos": true},
-            "sampling_options": {"temperature": 0.0},
-        });
-        // Decode mode's generate() rejects requests without prefill_result;
-        // synthesize an empty handoff so the canary clears the precondition.
-        if self.disaggregation_mode.is_decode() {
-            payload["prefill_result"] = serde_json::json!({"disaggregated_params": {}});
-        }
-        payload[HEALTH_CHECK_KEY] = serde_json::Value::Bool(true);
-        Ok(Some(payload))
-    }
-
-    async fn cleanup(&self) -> Result<(), DynamoError> {
-        // Signal every in-flight stream to terminate via its own
-        // `ctx.stopped()` path — each yields a `Cancelled` terminal and
-        // the guard drops its active-requests entry. This avoids the
-        // race where `active.clear()` would drop channels first and
-        // streams would see `rx.recv() → None` as a "channel closed"
-        // error instead of a clean cancellation.
-        //
-        // Collect contexts first, then drop the iterator before firing
-        // `stop_generating()`. Holding `DashMap::iter()`'s read locks
-        // while a stream tries to `active.remove()` (via its guard)
-        // would briefly contend; this pattern sidesteps it.
-        let ctxs: Vec<_> = self
-            .active
-            .iter()
-            .map(|entry| entry.value().ctx.clone())
-            .collect();
-        for ctx in ctxs {
-            ctx.stop_generating();
-        }
-        self.cancel.cancel();
-        tracing::info!("mocker backend: cleanup invoked");
-        Ok(())
+        };
+        Ok(((), Box::pin(stream)))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use clap::Parser as _;
+    use dynamo_backend_common::testing::{
+        ConformanceMode, run_plugin_conformance, token_call, tokens_serving,
+    };
     use dynamo_backend_common::{
-        BackendError, ErrorType, FinishReason, SamplingOptions, StopConditions,
+        AsyncEngineContext, BackendError, ErrorType, FinishReason, PreprocessedRequest,
+        SamplingOptions, StopConditions,
     };
     use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
     use futures::StreamExt;
 
-    /// Wraps a runtime context into a `GenerateContext` for tests. None of the
-    /// mocker tests exercise the deferred-abort path so `first_token` is None.
-    fn gen_ctx(ctx: Arc<dyn AsyncEngineContext>) -> GenerateContext {
-        GenerateContext::new(ctx, None)
-    }
-
-    fn test_engine() -> MockerBackend {
-        test_engine_with_mode(DisaggregationMode::Aggregated)
-    }
-
-    fn test_engine_with_mode(mode: DisaggregationMode) -> MockerBackend {
+    fn test_plugin() -> MockerPlugin {
         let args = Args::try_parse_from(["bin"]).unwrap();
         let engine_args = build_engine_args(&args).unwrap();
-        MockerBackend::new(args.model_name, args.context_length, engine_args, mode)
+        MockerPlugin {
+            model_name: args.model_name,
+            context_length: args.context_length,
+            engine_args,
+        }
     }
 
-    async fn collect_ok(
-        stream: futures::stream::BoxStream<'static, Result<LLMEngineOutput, DynamoError>>,
-    ) -> Vec<LLMEngineOutput> {
+    /// The target that the binary gives the sidecar runner, with the role `mode`.
+    fn target(mode: DisaggregationMode) -> EngineTarget {
+        let worker = WorkerConfig {
+            disaggregation_mode: mode,
+            ..WorkerConfig::default()
+        };
+        EngineTarget::new(String::new(), HostKind::Sidecar, worker)
+    }
+
+    /// Connect as a host does: the connection, and the serving object of its one entry.
+    async fn connect(
+        mode: DisaggregationMode,
+    ) -> (Box<dyn EngineConnection>, Arc<dyn Serving<Tokens>>) {
+        let connection = test_plugin()
+            .connect(&target(mode))
+            .await
+            .expect("the mocker engine starts");
+        let serving = tokens_serving(&connection.entries().remove(0));
+        (connection, serving)
+    }
+
+    /// Make one token call as a host does, and give its stream out.
+    async fn generate(
+        serving: &dyn Serving<Tokens>,
+        request: PreprocessedRequest,
+        ctx: Arc<dyn AsyncEngineContext>,
+    ) -> Result<ReplyStream<LLMEngineOutput>, DynamoError> {
+        token_call(serving, request, ctx)
+            .await
+            .map(|call| call.stream)
+    }
+
+    async fn collect_ok(stream: ReplyStream<LLMEngineOutput>) -> Vec<LLMEngineOutput> {
         stream
             .collect::<Vec<_>>()
             .await
             .into_iter()
             .map(|item| item.expect("engine yielded Err in test"))
             .collect()
+    }
+
+    /// [`collect_ok`] under a time limit, for a stream that only the release of its
+    /// connection ends: a release that does not end it fails the test.
+    async fn collect_in_time(stream: ReplyStream<LLMEngineOutput>) -> Vec<LLMEngineOutput> {
+        tokio::time::timeout(Duration::from_secs(5), collect_ok(stream))
+            .await
+            .expect("the stream must end")
     }
 
     fn request(max_tokens: Option<u32>) -> PreprocessedRequest {
@@ -673,6 +658,13 @@ mod tests {
             .output_options(Default::default())
             .build()
             .unwrap()
+    }
+
+    /// The tasks that are alive on the runtime of the test, apart from the test itself.
+    fn alive_tasks() -> usize {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
     }
 
     #[test]
@@ -699,61 +691,71 @@ mod tests {
         assert!(build_engine_args(&args).is_err());
     }
 
+    #[test]
+    fn the_plugin_supports_the_sidecar_host_only() {
+        assert_eq!(test_plugin().hosts(), [HostKind::Sidecar]);
+    }
+
     #[tokio::test]
-    async fn start_returns_advertised_metadata() {
+    async fn connect_returns_advertised_metadata() {
         for (limit, advertised_limit) in [(256, Some(256)), (usize::MAX, None)] {
-            let mut engine = test_engine();
-            engine.engine_args.max_num_seqs = limit;
-            engine.engine_args.max_num_batched_tokens = limit;
-            let cfg = engine.start(0).await.unwrap();
-            assert_eq!(cfg.model, "mocker-model");
-            let llm = cfg
-                .llm
-                .expect("LLM engine advertises registration metadata");
-            assert_eq!(llm.kv_cache_block_size, Some(64));
-            assert_eq!(llm.total_kv_blocks, Some(16384));
-            assert_eq!(llm.max_num_seqs, advertised_limit);
-            assert_eq!(llm.max_num_batched_tokens, advertised_limit);
-            assert_eq!(llm.context_length, Some(8192));
-            engine.cleanup().await.unwrap();
+            let mut plugin = test_plugin();
+            plugin.engine_args.max_num_seqs = limit;
+            plugin.engine_args.max_num_batched_tokens = limit;
+            let connection = plugin
+                .connect(&target(DisaggregationMode::Aggregated))
+                .await
+                .unwrap();
+            let entry = connection.entries().remove(0);
+            assert_eq!(entry.description.model, "mocker-model");
+            let tokens = entry
+                .description
+                .tokens
+                .as_ref()
+                .expect("a tokens entry advertises its token facts");
+            assert_eq!(tokens.kv_cache_block_size, Some(64));
+            assert_eq!(tokens.total_kv_blocks, Some(16384));
+            assert_eq!(tokens.max_num_seqs, advertised_limit);
+            assert_eq!(tokens.max_num_batched_tokens, advertised_limit);
+            assert_eq!(tokens.context_length, Some(8192));
+            connection.close().await;
         }
     }
 
     #[tokio::test]
-    async fn double_start_errors_without_breaking_engine() {
-        // Regression: a second `start()` used to cancel the live engine's
-        // shared token (via the second scheduler's `CancelGuard` firing
-        // on drop), leaving the engine unusable. The fix is to reject
-        // the second call BEFORE creating a second scheduler.
-        let engine = test_engine();
-        engine.start(0).await.unwrap();
-
-        let err = engine.start(0).await.unwrap_err();
-        assert_eq!(
-            err.error_type(),
-            ErrorType::Backend(BackendError::EngineShutdown)
-        );
-
-        // The engine must still serve after the rejected double-start.
-        let ctx = Context::new(());
-        let stream = engine
-            .generate(request(Some(2)), gen_ctx(ctx.context()))
+    async fn the_entry_has_the_pushed_kv_source_and_no_other_optional_part() {
+        let connection = test_plugin()
+            .connect(&target(DisaggregationMode::Aggregated))
             .await
-            .expect("engine must still be usable after rejected double-start");
-        let chunks: Vec<_> = collect_ok(stream).await;
-        let terminal = chunks.last().expect("at least a terminal");
-        assert!(
-            matches!(terminal.finish_reason, Some(FinishReason::Length)),
-            "stream must still complete normally, got {:?}",
-            terminal.finish_reason
-        );
+            .unwrap();
 
-        engine.cleanup().await.unwrap();
+        let mut entries = connection.entries();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            connection.entries().is_empty(),
+            "the entries are given one time"
+        );
+        let entry = entries.remove(0);
+        assert_eq!(entry.description.served_name(), Some("mocker-model"));
+        assert_eq!(entry.description.shapes, Shapes::ONE_IN_MANY_OUT);
+        assert!(matches!(
+            entry.kv_events.as_slice(),
+            [KvEventSource::Push { dp_rank: 0, .. }]
+        ));
+        // The engine reports no load and has no canary: the host counts the calls in flight
+        // and sends the canary of the operator, if one is set.
+        assert!(entry.load.is_none());
+        assert!(entry.canary.is_none());
+        assert!(entry.readiness.is_none());
+        assert!(entry.loras.is_none());
+        assert!(entry.controls.is_none());
+
+        connection.close().await;
     }
 
     #[test]
     fn from_args_produces_valid_config() {
-        let (_engine, config) = MockerBackend::from_args(Some(vec![
+        let (_plugin, config) = MockerPlugin::from_args(Some(vec![
             "bin".to_string(),
             "--model-name".to_string(),
             "custom-served".to_string(),
@@ -772,29 +774,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generate_before_start_is_an_error() {
-        let engine = test_engine();
+    async fn a_second_connection_does_not_stop_the_first() {
+        // Each `connect` starts a scheduler with a cancel token of its own. With one shared
+        // token, the release of the second connection would stop the scheduler of the first.
+        let (first, first_serving) = connect(DisaggregationMode::Aggregated).await;
+        let (second, _second_serving) = connect(DisaggregationMode::Aggregated).await;
+        second.close().await;
+        drop(second);
+
+        // The first connection must still serve.
         let ctx = Context::new(());
-        let result = engine
-            .generate(request(Some(1)), gen_ctx(ctx.context()))
-            .await;
-        let Err(err) = result else {
-            panic!("expected generate() to fail before start()");
-        };
-        assert_eq!(
-            err.error_type(),
-            ErrorType::Backend(BackendError::EngineShutdown)
+        let stream = generate(&*first_serving, request(Some(2)), ctx.context())
+            .await
+            .expect("the first connection must still be usable after the second one closed");
+        let chunks: Vec<_> = collect_in_time(stream).await;
+        let terminal = chunks.last().expect("at least a terminal");
+        assert!(
+            matches!(terminal.finish_reason, Some(FinishReason::Length)),
+            "stream must still complete normally, got {:?}",
+            terminal.finish_reason
         );
+
+        first.close().await;
     }
 
     #[tokio::test]
     async fn generate_with_zero_max_tokens_emits_empty_length_terminal() {
-        let engine = test_engine();
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
 
         let ctx = Context::new(());
-        let stream = engine
-            .generate(request(Some(0)), gen_ctx(ctx.context()))
+        let stream = generate(&*serving, request(Some(0)), ctx.context())
             .await
             .expect("stream");
         let chunks: Vec<_> = collect_ok(stream).await;
@@ -809,7 +818,7 @@ mod tests {
         assert_eq!(u.prompt_tokens, 3);
         assert_eq!(u.completion_tokens, 0);
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 
     #[tokio::test]
@@ -818,14 +827,12 @@ mod tests {
         // choosing its terminal reason. Lock that in so a future refactor
         // can't silently fall back to a Length terminal on cancelled
         // requests.
-        let engine = test_engine();
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
 
         let ctx = Context::new(());
         let ctrl = ctx.context();
         ctrl.stop_generating();
-        let stream = engine
-            .generate(request(Some(0)), gen_ctx(ctrl))
+        let stream = generate(&*serving, request(Some(0)), ctrl)
             .await
             .expect("stream");
         let chunks: Vec<_> = collect_ok(stream).await;
@@ -836,18 +843,16 @@ mod tests {
             Some(FinishReason::Cancelled)
         ));
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 
     #[tokio::test]
     async fn generate_runs_to_completion() {
-        let engine = test_engine();
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
 
         let ctx = Context::new(());
         let ctrl = ctx.context();
-        let stream = engine
-            .generate(request(Some(4)), gen_ctx(ctrl))
+        let stream = generate(&*serving, request(Some(4)), ctrl)
             .await
             .expect("stream");
         let chunks: Vec<_> = collect_ok(stream).await;
@@ -863,18 +868,16 @@ mod tests {
         assert_eq!(u.prompt_tokens, 3);
         assert_eq!(u.completion_tokens, 4);
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 
     #[tokio::test]
     async fn generate_cancellation_yields_cancelled_chunk() {
-        let engine = test_engine();
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
 
         let ctx = Context::new(());
         let ctrl = ctx.context();
-        let stream = engine
-            .generate(request(Some(10_000)), gen_ctx(ctrl.clone()))
+        let stream = generate(&*serving, request(Some(10_000)), ctrl.clone())
             .await
             .expect("stream");
         ctrl.stop_generating();
@@ -887,19 +890,21 @@ mod tests {
             terminal.finish_reason
         );
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 
     #[tokio::test]
     async fn closed_scheduler_queue_cleans_up_pending_request() {
-        let engine = test_engine();
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         drop(request_rx);
-        assert!(engine.request_tx.set(request_tx).is_ok());
+        let serving = MockerServing {
+            disaggregation_mode: DisaggregationMode::Aggregated,
+            request_tx,
+            active: Arc::new(DashMap::new()),
+            stop: CancellationToken::new(),
+        };
 
-        let result = engine
-            .generate(request(Some(1)), gen_ctx(Context::new(()).context()))
-            .await;
+        let result = generate(&serving, request(Some(1)), Context::new(()).context()).await;
         let Err(err) = result else {
             panic!("closed scheduler queue must reject the request");
         };
@@ -908,16 +913,115 @@ mod tests {
             ErrorType::Backend(BackendError::EngineShutdown)
         );
         assert!(
-            engine.active.is_empty(),
+            serving.active.is_empty(),
             "failed enqueue must be removed from active state"
         );
     }
 
     #[tokio::test]
     async fn mocker_passes_conformance() {
-        dynamo_backend_common::testing::run_conformance(test_engine)
+        run_plugin_conformance(
+            &test_plugin(),
+            &target(DisaggregationMode::Aggregated),
+            ConformanceMode::Token,
+        )
+        .await
+        .expect("mocker backend must satisfy conformance");
+    }
+
+    #[tokio::test]
+    async fn close_ends_an_in_flight_stream_with_a_cancelled_terminal() {
+        let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
+        let mut stream = generate(&*serving, request(Some(10_000)), Context::new(()).context())
             .await
-            .expect("mocker backend must satisfy conformance");
+            .expect("stream");
+        let first = stream.next().await.expect("a first chunk").unwrap();
+        assert!(first.finish_reason.is_none());
+
+        connection.close().await;
+
+        let chunks: Vec<_> = collect_in_time(stream).await;
+        let terminal = chunks.last().expect("at least a terminal");
+        assert!(
+            matches!(terminal.finish_reason, Some(FinishReason::Cancelled)),
+            "expected Cancelled terminal, got {:?}",
+            terminal.finish_reason
+        );
+    }
+
+    /// The context of a call is the host's. The host reads it to tell a client that went
+    /// away from a connection that ended, so the release of the connection ends an open call
+    /// and does not stop its context.
+    #[tokio::test]
+    async fn the_release_ends_an_open_call_and_does_not_stop_the_context_of_the_host() {
+        for close in [true, false] {
+            let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
+            let context = Context::new(()).context();
+            let mut stream = generate(&*serving, request(Some(10_000)), context.clone())
+                .await
+                .expect("stream");
+            let first = stream.next().await.expect("a first chunk").unwrap();
+            assert!(first.finish_reason.is_none());
+
+            if close {
+                connection.close().await;
+            } else {
+                drop(connection);
+            }
+
+            let chunks: Vec<_> = collect_in_time(stream).await;
+            let terminal = chunks.last().expect("at least a terminal");
+            assert!(
+                matches!(terminal.finish_reason, Some(FinishReason::Cancelled)),
+                "close={close}: expected Cancelled terminal, got {:?}",
+                terminal.finish_reason
+            );
+            assert!(
+                !context.is_stopped() && !context.is_killed(),
+                "close={close}: the release stopped the context of the host"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_dropped_with_no_close_stops_what_connect_started() {
+        assert_eq!(alive_tasks(), 0);
+        let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
+        assert!(
+            alive_tasks() >= 2,
+            "connect starts the scheduler and the dispatcher"
+        );
+        let stream = generate(&*serving, request(Some(10_000)), Context::new(()).context())
+            .await
+            .expect("stream");
+
+        // The host still has the serving object of the entry and an open call.
+        drop(connection);
+
+        let chunks: Vec<_> = collect_in_time(stream).await;
+        let terminal = chunks.last().expect("at least a terminal");
+        assert!(
+            matches!(terminal.finish_reason, Some(FinishReason::Cancelled)),
+            "expected Cancelled terminal, got {:?}",
+            terminal.finish_reason
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while alive_tasks() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the scheduler and the dispatcher stop when the connection is dropped");
+
+        // The scheduler is gone: the serving object refuses a new call.
+        let result = generate(&*serving, request(Some(1)), Context::new(()).context()).await;
+        let Err(err) = result else {
+            panic!("a call after the release must be refused");
+        };
+        assert_eq!(
+            err.error_type(),
+            ErrorType::Backend(BackendError::EngineShutdown)
+        );
     }
 
     fn request_with_prefill_result(prefill: serde_json::Value) -> PreprocessedRequest {
@@ -936,11 +1040,9 @@ mod tests {
         // client's max_tokens and stamp the terminal with disaggregated_params
         // so the frontend's PrefillRouter has something to forward to a
         // decode peer. Even if the user asks for 5 tokens, prefill caps to 1.
-        let engine = test_engine_with_mode(DisaggregationMode::Prefill);
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Prefill).await;
 
-        let stream = engine
-            .generate(request(Some(5)), gen_ctx(Context::new(()).context()))
+        let stream = generate(&*serving, request(Some(5)), Context::new(()).context())
             .await
             .expect("stream");
         let chunks = collect_ok(stream).await;
@@ -961,22 +1063,19 @@ mod tests {
         let usage = terminal.completion_usage.as_ref().unwrap();
         assert_eq!(usage.completion_tokens, 1);
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 
     #[tokio::test]
     async fn decode_mode_rejects_request_without_prefill_result() {
         // The frontend's PrefillRouter is responsible for forwarding the
         // prefill peer's disaggregated_params on the decode request. If it
-        // doesn't, generate must fail loudly with InvalidArgument so the
+        // doesn't, the call must fail loudly with InvalidArgument so the
         // misconfiguration surfaces immediately instead of producing
         // silently-incorrect tokens.
-        let engine = test_engine_with_mode(DisaggregationMode::Decode);
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Decode).await;
 
-        let result = engine
-            .generate(request(Some(2)), gen_ctx(Context::new(()).context()))
-            .await;
+        let result = generate(&*serving, request(Some(2)), Context::new(()).context()).await;
         let Err(err) = result else {
             panic!("decode without prefill_result must error");
         };
@@ -985,19 +1084,17 @@ mod tests {
             ErrorType::Backend(BackendError::InvalidArgument)
         );
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 
     #[tokio::test]
     async fn decode_mode_runs_to_completion_when_prefill_result_provided() {
-        let engine = test_engine_with_mode(DisaggregationMode::Decode);
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Decode).await;
 
         let req = request_with_prefill_result(serde_json::json!({
             "mocker_handle": "synthetic-from-test",
         }));
-        let stream = engine
-            .generate(req, gen_ctx(Context::new(()).context()))
+        let stream = generate(&*serving, req, Context::new(()).context())
             .await
             .expect("stream");
         let chunks = collect_ok(stream).await;
@@ -1014,24 +1111,30 @@ mod tests {
         // that's the prefill role.
         assert!(terminal.disaggregated_params.is_none());
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 
-    #[test]
-    fn from_args_propagates_disaggregation_mode_to_worker_config_and_engine() {
+    #[tokio::test]
+    async fn from_args_propagates_disaggregation_mode_to_worker_config_and_engine() {
         // The mode flows two places: onto WorkerConfig (consumed by the
-        // Rust Worker for registration) and onto the engine itself
-        // (consumed in generate() for per-mode dispatch). Both must
+        // Rust Worker for registration) and onto the serving object of the
+        // connection (consumed in call() for per-mode dispatch). Both must
         // agree — a mismatch would mean the engine ran prefill logic
         // while the runtime registered as decode (or vice versa).
-        let (engine, config) = MockerBackend::from_args(Some(vec![
+        let (plugin, config) = MockerPlugin::from_args(Some(vec![
             "bin".to_string(),
             "--disaggregation-mode".to_string(),
             "prefill".to_string(),
         ]))
         .unwrap();
         assert_eq!(config.disaggregation_mode, DisaggregationMode::Prefill);
-        assert_eq!(engine.disaggregation_mode, DisaggregationMode::Prefill);
+        let connection = plugin.open(config).unwrap();
+        assert_eq!(
+            connection.serving.disaggregation_mode,
+            DisaggregationMode::Prefill
+        );
+        let entry = connection.entries().remove(0);
+        assert_eq!(entry.description.role(), DisaggregationMode::Prefill);
     }
 
     fn request_with_logprobs(max_tokens: u32, logprobs: Option<u32>) -> PreprocessedRequest {
@@ -1048,11 +1151,9 @@ mod tests {
     async fn logprobs_absent_when_not_requested() {
         // Default request has output_options.logprobs = None — confirm no
         // log_probs / top_logprobs leak onto chunks.
-        let engine = test_engine();
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
 
-        let stream = engine
-            .generate(request(Some(3)), gen_ctx(Context::new(()).context()))
+        let stream = generate(&*serving, request(Some(3)), Context::new(()).context())
             .await
             .expect("stream");
         let chunks: Vec<_> = collect_ok(stream).await;
@@ -1061,43 +1162,41 @@ mod tests {
             assert!(c.top_logprobs.is_none());
         }
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 
     #[tokio::test]
     async fn logprobs_zero_emits_selected_only() {
         // logprobs=Some(0) means "selected token logprob only" — no top-k.
-        let engine = test_engine();
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
 
-        let stream = engine
-            .generate(
-                request_with_logprobs(2, Some(0)),
-                gen_ctx(Context::new(()).context()),
-            )
-            .await
-            .expect("stream");
+        let stream = generate(
+            &*serving,
+            request_with_logprobs(2, Some(0)),
+            Context::new(()).context(),
+        )
+        .await
+        .expect("stream");
         let chunks: Vec<_> = collect_ok(stream).await;
         for c in &chunks {
             assert_eq!(c.log_probs.as_ref().map(|v| v.len()), Some(1));
             assert!(c.top_logprobs.is_none());
         }
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 
     #[tokio::test]
     async fn logprobs_with_top_k_emits_alternatives() {
-        let engine = test_engine();
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
 
-        let stream = engine
-            .generate(
-                request_with_logprobs(2, Some(3)),
-                gen_ctx(Context::new(()).context()),
-            )
-            .await
-            .expect("stream");
+        let stream = generate(
+            &*serving,
+            request_with_logprobs(2, Some(3)),
+            Context::new(()).context(),
+        )
+        .await
+        .expect("stream");
         let chunks: Vec<_> = collect_ok(stream).await;
         for c in &chunks {
             let top = c.top_logprobs.as_ref().expect("top_logprobs populated");
@@ -1108,7 +1207,7 @@ mod tests {
             assert_eq!(ranks, vec![1, 2, 3, 4]);
         }
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 
     #[tokio::test]
@@ -1116,22 +1215,21 @@ mod tests {
         // A client request asking for an unbounded number of top
         // logprobs must get capped at MAX_LOGPROBS so the per-chunk
         // top-k allocation stays bounded.
-        let engine = test_engine();
-        engine.start(0).await.unwrap();
+        let (connection, serving) = connect(DisaggregationMode::Aggregated).await;
 
-        let stream = engine
-            .generate(
-                request_with_logprobs(1, Some(u32::MAX)),
-                gen_ctx(Context::new(()).context()),
-            )
-            .await
-            .expect("stream");
+        let stream = generate(
+            &*serving,
+            request_with_logprobs(1, Some(u32::MAX)),
+            Context::new(()).context(),
+        )
+        .await
+        .expect("stream");
         let chunks: Vec<_> = collect_ok(stream).await;
         for c in &chunks {
             let top = c.top_logprobs.as_ref().expect("top_logprobs populated");
             assert_eq!(top[0].len() as u32, MAX_LOGPROBS + 1);
         }
 
-        engine.cleanup().await.unwrap();
+        connection.close().await;
     }
 }

@@ -436,7 +436,7 @@ pub struct Worker {
     connection: HostedConnection,
     /// Fired when the connection reports its loss, before the shutdown
     /// token. The shutdown then runs the loss sequence.
-    engine_lost: CancellationToken,
+    connection_lost: CancellationToken,
     /// How long `connect` took: the value of the model load time gauge.
     connect_time: Duration,
     state: LifecycleState,
@@ -490,7 +490,7 @@ impl Worker {
             serving,
             kv_events: parking_lot::Mutex::new(kv_events),
             connection,
-            engine_lost: CancellationToken::new(),
+            connection_lost: CancellationToken::new(),
             connect_time: Duration::ZERO,
             state: LifecycleState::Connected,
             engine_route_lifecycle: Arc::new(tokio::sync::RwLock::new(
@@ -556,7 +556,7 @@ impl Worker {
         // cancelled. A lost connection starts the same timer.
         let runtime = drt.runtime().clone();
         let connection = self.connection.clone();
-        let engine_lost = self.engine_lost.clone();
+        let connection_lost = self.connection_lost.clone();
         let outcome = {
             let inner_fut = self.run_inner(drt, &shutdown);
             tokio::pin!(inner_fut);
@@ -574,7 +574,7 @@ impl Worker {
                         tracing::error!(%error, "Engine lost; shutting down the worker");
                         // Before the shutdown token, so that the shutdown
                         // reads the loss.
-                        engine_lost.cancel();
+                        connection_lost.cancel();
                         shutdown.cancel();
                     }
                     runtime.mark_shutting_down();
@@ -1162,7 +1162,7 @@ impl Worker {
     /// otherwise.
     async fn run_engine_shutdown_steps(&mut self) {
         let grace = grace_period_secs();
-        if self.engine_lost.is_cancelled() {
+        if self.connection_lost.is_cancelled() {
             self.run_engine_loss_steps_with_grace(grace).await
         } else {
             self.run_engine_shutdown_steps_with_grace(grace).await
@@ -1347,7 +1347,7 @@ fn stamp_canary_marker(mut value: serde_json::Value) -> Option<serde_json::Value
         return None;
     };
     obj.insert(
-        crate::engine::HEALTH_CHECK_KEY.to_string(),
+        crate::connection::HEALTH_CHECK_KEY.to_string(),
         serde_json::Value::Bool(true),
     );
     Some(value)
@@ -1874,8 +1874,7 @@ pub(crate) fn validate_llm_model_input(model_input: ModelInput) -> Result<(), Dy
     Err(err(
         ErrorType::Backend(BackendError::InvalidArgument),
         format!(
-            "LLMEngine (token pipeline) requires ModelInput::Tokens; got '{}'. \
-             Use a RawEngine for ModelInput::Text / Tensor.",
+            "the tokens payload requires ModelInput::Tokens; got '{}'",
             model_input.as_str()
         ),
     ))
@@ -2892,7 +2891,7 @@ mod tests {
                 let start = tokio::time::Instant::now();
                 let calls_token_fired = watch_calls_token(&worker);
                 if is_lost {
-                    worker.engine_lost.cancel();
+                    worker.connection_lost.cancel();
                 }
 
                 worker.run_engine_shutdown_steps().await;
@@ -2961,7 +2960,7 @@ mod tests {
     fn stamp_canary_marker_injects_into_object() {
         let stamped = stamp_canary_marker(serde_json::json!({"token_ids": [1]})).unwrap();
         assert_eq!(
-            stamped[crate::engine::HEALTH_CHECK_KEY],
+            stamped[crate::connection::HEALTH_CHECK_KEY],
             serde_json::json!(true)
         );
         assert_eq!(stamped["token_ids"], serde_json::json!([1]));
@@ -2977,10 +2976,10 @@ mod tests {
     fn stamp_canary_marker_overrides_falsy_marker() {
         // An operator can't disarm the marker by setting it false in their override.
         let stamped =
-            stamp_canary_marker(serde_json::json!({crate::engine::HEALTH_CHECK_KEY: false}))
+            stamp_canary_marker(serde_json::json!({crate::connection::HEALTH_CHECK_KEY: false}))
                 .unwrap();
         assert_eq!(
-            stamped[crate::engine::HEALTH_CHECK_KEY],
+            stamped[crate::connection::HEALTH_CHECK_KEY],
             serde_json::json!(true)
         );
     }

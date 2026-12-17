@@ -24,7 +24,7 @@ fn the_first_installed_registry_is_the_one_every_caller_gets() {
 
     let mut registry = default_registry();
     registry
-        .register_plugin(
+        .register(
             "catalog-engine",
             Arc::new(FakePlugin::new().with_hosts([HostKind::Direct])),
         )

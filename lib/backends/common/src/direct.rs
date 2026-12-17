@@ -59,9 +59,9 @@ use tracing::Instrument;
 
 use crate::adapter::EngineAdapter;
 use crate::connection::{
-    EngineParameters, EnginePlugin, EngineTarget, Entry, EntryServing, HostKind, ReleaseRule,
+    EngineParameters, EnginePlugin, EngineTarget, Entry, EntryServing, HostKind, KvEventSource,
+    ReleaseRule,
 };
-use crate::engine::KvEventSource;
 use crate::error::{BackendError, DynamoError, ErrorType, invalid_argument};
 use crate::host::NOT_BUILT;
 use crate::host::accept::{Accepted, accept, accept_plugin, is_configuration_error};
@@ -1864,7 +1864,7 @@ mod tests {
         let text_input = rejection([text_input]).await;
         assert!(
             text_input.starts_with(
-                "the entry 'generate': LLMEngine (token pipeline) requires ModelInput::Tokens; got 'text'"
+                "the entry 'generate': the tokens payload requires ModelInput::Tokens; got 'text'"
             ),
             "{text_input}"
         );

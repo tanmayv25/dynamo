@@ -3,23 +3,23 @@
 
 //! Dynamo's SGLang integration.
 //!
-//! [`SglangEngine`] implements [`dynamo_backend_common::LLMEngine`] by proxying
-//! inference to an out-of-process SGLang engine over
-//! `sglang.api.v1.SglangService`, the native gRPC contract of SGLang's Rust
-//! server (`SGLANG_RUST_SERVER=1`). Model identity, disaggregation role,
-//! parallelism, KV block sizing, and context length are discovered from the
-//! engine's gRPC metadata RPCs. [`SglangEngine::connect`] builds it from typed
-//! [`SglangEngineOptions`]; the SGLang sidecar hosts it in a Dynamo worker.
-//! [`plugin::register`] registers it as the `sglang` engine type, which a
-//! frontend that dials SGLang itself resolves from the engine plugin
-//! registry and builds with no sidecar.
+//! [`SglangPlugin`] is the engine plugin of the `sglang` engine type. Its
+//! `connect` gives a connection that proxies inference to an out-of-process
+//! SGLang engine over `sglang.api.v1.SglangService`, the native gRPC contract
+//! of SGLang's Rust server (`SGLANG_RUST_SERVER=1`). Model identity,
+//! disaggregation role, parallelism, KV block sizing, and context length are
+//! discovered from the engine's gRPC metadata RPCs. The SGLang sidecar makes
+//! the plugin from typed [`SglangEngineOptions`] and hosts its connection in a
+//! Dynamo worker. [`plugin::register`] registers the plugin in an engine
+//! plugin registry, from which a frontend that dials SGLang itself resolves it
+//! with no sidecar.
 //!
 //! SGLang's Rust server runs one listener per data-parallel group leader. One
-//! engine serves every listener of its node and owns their DP ranks. A request
+//! connection serves every listener of its node and owns their DP ranks. A request
 //! runs on the listener of the rank it names, and requests that name none take
 //! the node's listeners in turn.
 //!
-//! With the encode role, the engine instead serves SGLang's native HTTP
+//! With the encode role, the connection instead serves SGLang's native HTTP
 //! encoder, which has no gRPC API: it starts the request's `/encode` calls and
 //! hands the language worker a descriptor of them. An aggregated language
 //! worker with `route_to_encoder` forwards that descriptor to SGLang, which
@@ -49,6 +49,7 @@ mod protocol;
 /// The transport types of [`SglangEngineOptions`].
 pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 pub use engine::{
-    BootstrapHostFallback, DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEncoderOptions, SglangEngine,
+    BootstrapHostFallback, DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEncoderOptions,
     SglangEngineOptions,
 };
+pub use plugin::SglangPlugin;

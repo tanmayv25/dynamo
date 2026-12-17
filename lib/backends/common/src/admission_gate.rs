@@ -20,7 +20,7 @@
 //!
 //! Each backend worker owns its gate through a [`WorkerAdmissionGate`] held by
 //! the object that is the worker — the backend-common `Worker`, a native
-//! `EngineConfig::InProcessTokens`, or the Python `DistributedRuntime` that
+//! `EngineConfig::InProcessTokens` of `dynamo-llm`, or the Python `DistributedRuntime` that
 //! serves a Python backend's endpoints — and every endpoint serving for that
 //! worker is built with a clone of it. Endpoints of one worker therefore draw
 //! on the same capacity, while independent workers, even in one process, share
@@ -515,7 +515,7 @@ impl WorkerAdmissionGate {
     ///
     /// `component` is the one the worker serves. It only labels the gate's
     /// metric family and exposes it, once, on that component's registry when
-    /// the gate is created (see [`metrics`]); it never selects a gate, and a
+    /// the gate is created (see `metrics`); it never selects a gate, and a
     /// later call through any endpoint of the worker returns the same one.
     pub fn get_or_create(
         &self,

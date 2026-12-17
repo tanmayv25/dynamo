@@ -119,7 +119,7 @@ impl Frontend {
         // resolves `--direct-backend` from.
         let mut registry = EnginePluginRegistry::default();
         registry
-            .register_plugin("fake", fake_plugin_by_address(engines.clone()))
+            .register("fake", fake_plugin_by_address(engines.clone()))
             .unwrap();
         let plugin = registry
             .resolve(HostKind::Direct, "fake", &EngineParameters::empty())

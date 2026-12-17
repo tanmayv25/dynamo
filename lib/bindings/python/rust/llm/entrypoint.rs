@@ -1220,7 +1220,7 @@ mod direct_engine_tests {
         name: &'static str,
     ) -> impl FnOnce(&mut plugins::EnginePluginRegistry) -> Result<(), plugins::EnginePluginRegistryError>
     {
-        move |registry| registry.register_plugin(name, Arc::new(NotBuilt))
+        move |registry| registry.register(name, Arc::new(NotBuilt))
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_backend_common::{BackendError, DisaggregationMode, FinishReason, LLMEngine};
+use dynamo_backend_common::{BackendError, DisaggregationMode, FinishReason};
 use dynamo_discovery::ModelManager;
 use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 use dynamo_model_card::model_card::TokenizerKind;
@@ -607,8 +607,7 @@ async fn sigterm_withdraws_worker_and_releases_active_native_request<F: ProcessF
     peer.scheduler_idle().await;
     assert!(child.exit().await.success(), "{}", child.logs());
     let independent = peer.engine().await;
-    independent.start(0).await.unwrap();
-    independent.cleanup().await.unwrap();
+    independent.close().await;
     peer.shutdown().await;
 }
 
@@ -2024,6 +2023,85 @@ async fn sglang_capability_report_is_in_the_log() {
         child.shutdown().await;
         env.withdrawn("backend", &router).await;
         peer.shutdown().await;
+    })
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+/// An HTTP listener that answers each request with 200 and no body, as `/health` of SGLang's
+/// native encoder does. It gives its address.
+async fn native_encoder_health() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut received = Vec::new();
+                while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let mut chunk = [0; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        return;
+                    }
+                    received.extend_from_slice(&chunk[..read]);
+                }
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    address
+}
+
+/// The SGLang sidecar in the encode role starts beside a native encoder and registers its one
+/// entry. Its command line has the encoder options, and the role is in its worker settings:
+/// the check of the parameters before the first `connect` must take them.
+#[tokio::test]
+async fn sglang_encode_sidecar_starts_and_registers_its_entry() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let env = Environment::new().await;
+        let encoder = native_encoder_health().await;
+        let mut child = env.spawn_with_args::<sglang::Fixture>(
+            &encoder,
+            DisaggregationMode::Encode,
+            5,
+            &["--encoder-model-path", &env.model],
+        );
+
+        bounded("the registration of the encode entry", async {
+            while env.registrations("encode").await.is_empty() {
+                assert!(child.is_running(), "the sidecar exited\n{}", child.logs());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        let reports = child.log_events("capability report");
+        assert_eq!(reports.len(), 1, "{}", child.logs());
+        let report = &reports[0];
+        for (field, value) in [
+            ("engine", json!("sglang")),
+            ("host", json!("sidecar")),
+            ("endpoint", json!("generate")),
+            ("model", json!(env.model)),
+            ("payload", json!("tokens")),
+            ("role", json!("encode")),
+            ("entry", json!("on")),
+        ] {
+            assert_eq!(report[field], value, "{field}: {report}");
+        }
+
+        child.shutdown().await;
+        bounded("the withdrawal of the encode entry", async {
+            while !env.registrations("encode").await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
     })
     .await
     .expect("process scenario exceeded its overall deadline");

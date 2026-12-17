@@ -1110,6 +1110,42 @@ mod tests {
         }
     }
 
+    // The sidecar host reads the KV event sources of the entry only while KV routing is on.
+    // With KV routing off it makes no publisher, so it does not call a source that the
+    // plugin pushes.
+    #[tokio::test]
+    async fn the_kv_event_sources_are_read_only_while_kv_routing_is_on() {
+        for (enable_kv_routing, publishers) in [(false, 0), (true, 1)] {
+            let fake =
+                FakePlugin::new().with_entries([FakeEntry::tokens().with_pushed_kv_events(0)]);
+            let plugin = TestPlugin::new(&fake);
+            let targets = plugin.targets();
+            let mut sidecar = sidecar(plugin, LONG_DEADLINE);
+            sidecar.target.worker.enable_kv_routing = enable_kv_routing;
+
+            host(sidecar, |shutdown| {
+                let (fake, targets) = (fake.clone(), targets.clone());
+                async move {
+                    until_it_serves(&targets).await;
+                    assert_eq!(
+                        fake.pushed_publishers(),
+                        publishers,
+                        "enable_kv_routing={enable_kv_routing}"
+                    );
+                    shutdown.cancel();
+                }
+            })
+            .await
+            .expect("a process signal exits cleanly");
+
+            assert_eq!(
+                fake.pushed_publishers(),
+                publishers,
+                "enable_kv_routing={enable_kv_routing}"
+            );
+        }
+    }
+
     // A process signal while the worker serves: the worker withdraws and closes the
     // connection one time.
     #[tokio::test]

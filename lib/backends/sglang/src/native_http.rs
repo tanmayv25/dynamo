@@ -6,10 +6,10 @@
 use std::{io, time::Duration};
 
 use crate::generate_format::{Inspected, PAYLOAD_KEY, inspect};
+use dynamo_backend_common::connection::CallContext;
 use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
 use dynamo_backend_common::{
-    DisaggregationMode, DynamoError, FirstTokenNotifier, GenerateContext, LLMEngineOutput,
-    PreprocessedRequest,
+    DisaggregationMode, DynamoError, FirstTokenNotifier, LLMEngineOutput, PreprocessedRequest,
 };
 use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
@@ -413,7 +413,7 @@ impl NativeHttp {
     pub(crate) fn generate(
         self,
         request: NativeRequest,
-        ctx: GenerateContext,
+        ctx: CallContext,
         cancel: CancellationToken,
     ) -> BoxStream<'static, Result<LLMEngineOutput, DynamoError>> {
         Box::pin(async_stream::stream! {
@@ -668,10 +668,11 @@ mod tests {
 
     use std::time::Duration;
 
+    use dynamo_backend_common::connection::CallContext;
     use dynamo_backend_common::engine::RoutingHints;
     use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
     use dynamo_backend_common::{
-        BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, OutputOptions,
+        BackendError, DisaggregationMode, ErrorType, FinishReason, OutputOptions,
         PreprocessedRequest, SamplingOptions, StopConditions,
     };
     use futures::StreamExt;
@@ -1133,7 +1134,7 @@ mod tests {
         .to_string();
         let (port, server) = serve_once(body, "200 OK").await;
         let (first_token, first_token_seen) = watch::channel(false);
-        let ctx = GenerateContext::new(
+        let ctx = CallContext::new(
             dynamo_backend_common::testing::mock_context(),
             Some(first_token),
         );
@@ -1171,7 +1172,7 @@ mod tests {
             "data: [DONE]\n\n"
         );
         let (port, server) = serve_once(body.to_string(), "200 OK").await;
-        let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+        let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
         let outputs: Vec<_> = native_http(port)
             .generate(native_request(false), ctx, CancellationToken::new())
             .collect()
@@ -1196,7 +1197,7 @@ mod tests {
                 prefill_handoff: None,
                 keep_prefill_output: false,
             },
-            GenerateContext::new(dynamo_backend_common::testing::mock_context(), None),
+            CallContext::new(dynamo_backend_common::testing::mock_context(), None),
             CancellationToken::new(),
         );
         assert_eq!(stream.next().await.unwrap().unwrap().token_ids, [101]);
@@ -1222,8 +1223,7 @@ mod tests {
             // Prefill must fail fast instead of waiting for a terminal frame.
             for is_prefill in [false, true] {
                 let (port, server) = serve_once(format!("{token}{failure}"), "200 OK").await;
-                let ctx =
-                    GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+                let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
                 let mut stream = native_http(port).generate(
                     native_request(is_prefill),
                     ctx,
@@ -1264,7 +1264,7 @@ mod tests {
             let code: u16 = status[..3].parse().unwrap();
             let rejection = json!({"error": {"message": message, "code": code}}).to_string();
             let (port, server) = serve_once(rejection, status).await;
-            let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+            let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
             let mut stream =
                 native_http(port).generate(native_request(false), ctx, CancellationToken::new());
             let error = stream.next().await.unwrap().unwrap_err();
@@ -1294,7 +1294,7 @@ mod tests {
             ),
         ] {
             let (port, server) = serve_once(body.to_string(), status).await;
-            let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+            let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
             let mut stream =
                 native_http(port).generate(native_request(false), ctx, CancellationToken::new());
             let error = stream.next().await.unwrap().unwrap_err();
@@ -1313,7 +1313,7 @@ mod tests {
     async fn native_stream_rejects_invalid_output_ids() {
         let body = "data: {\"output_ids\":[-1],\"meta_info\":{\"finish_reason\":null}}\n\n";
         let (port, server) = serve_once(body.to_string(), "200 OK").await;
-        let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+        let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
         let mut stream = native_http(port).generate(
             NativeRequest {
                 rid: "rid".to_string(),
@@ -1340,7 +1340,7 @@ mod tests {
     async fn native_stream_rejects_events_over_configured_limit() {
         let body = "data: {\"output_ids\":[101],\"meta_info\":{\"finish_reason\":null}}\n\n";
         let (port, server) = serve_once(body.to_string(), "200 OK").await;
-        let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+        let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
         let native = NativeHttp {
             max_event_bytes: 16,
             ..native_http(port)
@@ -1370,7 +1370,7 @@ mod tests {
     #[tokio::test]
     async fn prefill_stream_rejects_backend_error_before_bootstrap() {
         let (port, server) = serve_once("rejected".to_string(), "500 Internal Server Error").await;
-        let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+        let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
         let mut stream = native_http(port).generate(
             NativeRequest {
                 rid: "rid".to_string(),
@@ -1405,7 +1405,7 @@ mod tests {
             ),
         ] {
             let (port, server) = serve_once(body.to_string(), "200 OK").await;
-            let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+            let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
             let mut stream = native_http(port).generate(
                 NativeRequest {
                     rid: "rid".to_string(),
@@ -1441,7 +1441,7 @@ mod tests {
         let response =
             json!({"output_ids": [101], "meta_info": {"finish_reason": {"type": "length"}}});
         let (port, server) = serve_once(format!("data: {response}\n\n"), "200 OK").await;
-        let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+        let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
         let mut stream = native_http(port).generate(native, ctx, CancellationToken::new());
         assert!(
             stream
@@ -1487,7 +1487,7 @@ mod tests {
             socket.write_all(body.as_bytes()).await.unwrap();
         });
 
-        let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+        let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
         let mut stream = native_http(port).generate(
             NativeRequest {
                 rid: "rid".to_string(),
@@ -1541,7 +1541,7 @@ mod tests {
     async fn cancellation_is_a_typed_stream_error() {
         let context = dynamo_backend_common::testing::mock_context();
         context.stop_generating();
-        let ctx = GenerateContext::new(context, None);
+        let ctx = CallContext::new(context, None);
         let mut stream = native_http(30000).generate(
             NativeRequest {
                 rid: "rid".to_string(),
@@ -1696,7 +1696,7 @@ mod tests {
             });
             let (abort, mut aborted) = abort_recorder().await;
 
-            let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+            let ctx = CallContext::new(dynamo_backend_common::testing::mock_context(), None);
             let native = NativeHttp {
                 abort,
                 decode_drain_timeout: Duration::from_millis(50),

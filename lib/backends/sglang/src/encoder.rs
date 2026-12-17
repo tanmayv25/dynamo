@@ -24,9 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
+use dynamo_backend_common::connection::{CallContext, Description};
+use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
 use dynamo_backend_common::{
-    DynamoError, EngineConfig, FinishReason, GenerateContext, LLMEngineOutput, PreprocessedRequest,
+    DynamoError, FinishReason, LLMEngineOutput, PreprocessedRequest, WorkerConfig,
 };
 use dynamo_frontend_protocols::worker::preprocessor::{
     ENCODER_RESULT_RELEASE_SUPPORTED, REQUIRES_ENCODER_RESULT,
@@ -64,8 +65,8 @@ const HEALTH_POLL_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Mark a `--route-to-encoder` language worker as unable to encode media
 /// itself: SGLang then takes media only through an encoder.
-pub(crate) fn require_encoder_result(config: &mut EngineConfig) {
-    config
+pub(crate) fn require_encoder_result(description: &mut Description) {
+    description
         .runtime_data
         .insert(REQUIRES_ENCODER_RESULT.into(), true.into());
 }
@@ -431,20 +432,23 @@ impl Encoder {
         &self.advertised
     }
 
-    /// Wait until the encoder is healthy, then describe the encode worker.
-    pub(crate) async fn start(
+    /// Wait until the encoder is healthy, or until `deadline`.
+    pub(crate) async fn await_health(
         &self,
-        transport: &GrpcTransportConfig,
-    ) -> Result<EngineConfig, DynamoError> {
-        let deadline = Instant::now() + transport.startup_deadline;
+        deadline: Instant,
+        retry_interval: Duration,
+    ) -> Result<(), DynamoError> {
         let health = self.endpoint.with_path("/health");
-        NativeHttp::await_health(&self.http, health, deadline, transport.retry_interval).await?;
-        Ok(EngineConfig {
-            model: self.model_path.clone(),
-            served_model_name: self.served_model_name.clone(),
-            llm: Some(Default::default()),
-            ..Default::default()
-        })
+        NativeHttp::await_health(&self.http, health, deadline, retry_interval).await
+    }
+
+    /// What the encode worker serves, with the worker settings `worker`. The
+    /// encoder reports no limits, so the token facts are empty.
+    pub(crate) fn description(&self, worker: WorkerConfig) -> Description {
+        let mut description = Description::new(self.model_path.clone(), worker);
+        description.served_model_name = self.served_model_name.clone();
+        description.tokens = Some(Default::default());
+        description
     }
 
     /// Polls `/health` and resolves with the reason once the encoder cannot be
@@ -499,13 +503,13 @@ impl Encoder {
     pub(crate) fn encode(
         &self,
         request: PreprocessedRequest,
-        ctx: GenerateContext,
+        ctx: CallContext,
         stop: CancellationToken,
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
         if request.is_encoder_result_release() {
             return self.release(&request, &ctx);
         }
-        if request.is_probe {
+        if ctx.is_probe() {
             return Ok(self.probe());
         }
         let request_id = ctx.id().to_string();
@@ -581,7 +585,7 @@ impl Encoder {
     fn release(
         &self,
         request: &PreprocessedRequest,
-        ctx: &GenerateContext,
+        ctx: &CallContext,
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
         let descriptor = request
             .encoder_result
@@ -910,9 +914,12 @@ mod tests {
 
     #[test]
     fn language_workers_require_a_result_and_encoders_advertise_a_reachable_url() {
-        let mut config = EngineConfig::default();
-        require_encoder_result(&mut config);
-        assert_eq!(config.runtime_data[REQUIRES_ENCODER_RESULT], json!(true));
+        let mut description = Description::new("", WorkerConfig::default());
+        require_encoder_result(&mut description);
+        assert_eq!(
+            description.runtime_data[REQUIRES_ENCODER_RESULT],
+            json!(true)
+        );
 
         assert_eq!(advertised_url("e:30000").unwrap(), "http://e:30000");
         assert_eq!(advertised_url("http://e").unwrap(), "http://e:80");
@@ -972,7 +979,7 @@ mod tests {
             body.len()
         );
         let encoder = patient(encoder_at(&fake_encoder(Some(reply)).await));
-        let ctx = GenerateContext::new(mock_context(), None);
+        let ctx = CallContext::new(mock_context(), None);
         let mut stream = encoder
             .encode(
                 request(&[("image_url", &[IMAGE])]),
@@ -1001,7 +1008,7 @@ mod tests {
         let address = listener.local_addr().unwrap().to_string();
         drop(listener);
         let encoder = patient(encoder_at(&address));
-        let ctx = GenerateContext::new(mock_context(), None);
+        let ctx = CallContext::new(mock_context(), None);
         let mut stream = encoder
             .encode(
                 request(&[("image_url", &[IMAGE])]),
@@ -1020,7 +1027,7 @@ mod tests {
     async fn a_running_encode_yields_its_descriptor_and_release_aborts_it() {
         let address = fake_encoder(None).await;
         let encoder = encoder_at(&address);
-        let ctx = GenerateContext::new(mock_context(), None);
+        let ctx = CallContext::new(mock_context(), None);
         let request_id = ctx.id().to_string();
         let mut stream = encoder
             .encode(
@@ -1064,7 +1071,7 @@ mod tests {
                 .extra_args(Some(json!({ (RELEASE_ENCODER_RESULT): true })))
                 .build()
                 .unwrap();
-            let ctx = GenerateContext::new(mock_context(), None);
+            let ctx = CallContext::new(mock_context(), None);
             encoder.encode(cleanup, ctx, CancellationToken::new())
         };
         // A release names its own encoder.
@@ -1128,7 +1135,7 @@ mod tests {
     async fn an_encode_the_encoder_answers_counts_as_finished() {
         let reply = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
         let encoder = patient(encoder_at(&fake_encoder(Some(reply.into())).await));
-        let ctx = GenerateContext::new(mock_context(), None);
+        let ctx = CallContext::new(mock_context(), None);
         let mut stream = encoder
             .encode(
                 request(&[("image_url", &[IMAGE])]),
@@ -1145,9 +1152,10 @@ mod tests {
     async fn a_probe_checks_the_encoder_health_and_encodes_nothing() {
         let reply = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
         let encoder = encoder_at(&fake_encoder(Some(reply.into())).await);
+        // A host marks the request and the context of a canary call.
         let mut probe = request(&[("image_url", &[IMAGE])]);
         probe.is_probe = true;
-        let ctx = GenerateContext::new(mock_context(), None);
+        let ctx = CallContext::new(mock_context(), None).with_probe(true);
         let mut stream = encoder
             .encode(probe, ctx, CancellationToken::new())
             .unwrap();
@@ -1161,7 +1169,7 @@ mod tests {
     async fn a_request_stopped_before_its_terminal_aborts_the_encode() {
         let encoder = patient(encoder_at(&fake_encoder(None).await));
         let stop = CancellationToken::new();
-        let ctx = GenerateContext::new(mock_context(), None);
+        let ctx = CallContext::new(mock_context(), None);
         let mut stream = encoder
             .encode(request(&[("image_url", &[IMAGE])]), ctx, stop.clone())
             .unwrap();

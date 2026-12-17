@@ -3,7 +3,7 @@
 
 //! Debug-build stream validator.
 //!
-//! Wraps the engine's returned stream and panics on contract violations:
+//! Wraps the stream that a tokens serving object returns and panics on contract violations:
 //! - a chunk yielded after a terminal chunk (one carrying `finish_reason`)
 //! - an Encode-mode non-cancelled terminal that lacks an
 //!   `encoder_result: Some(Value::Object(_))` payload (engines that build
@@ -35,7 +35,7 @@ pub(crate) fn wrap(
         while let Some(item) = inner.next().await {
             assert!(
                 !terminal_seen,
-                "LLMEngine contract violation: item yielded after terminal item \
+                "token stream contract violation: item yielded after terminal item \
                  (a chunk with finish_reason set, or an Err, must be the last item)"
             );
             match &item {

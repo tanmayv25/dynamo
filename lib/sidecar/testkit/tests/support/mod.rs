@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use dynamo_backend_common::{BackendError, DisaggregationMode, LLMEngine, PreprocessedRequest};
+use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
 use dynamo_mocker::scheduler::MockerMetrics;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
-use dynamo_sidecar_testkit::fixtures::Outputs;
+use dynamo_sidecar_testkit::fixtures::{Connected, Outputs};
 
 pub mod sglang;
 
@@ -38,23 +38,23 @@ pub enum GenerateOpening {
     OnStreamPoll,
 }
 
-/// How a request refused before any response reaches `generate()`'s caller.
+/// How a request refused before any response reaches the caller of `call`.
 pub enum Rejection {
-    /// `generate()` returns the error.
+    /// `call` returns the error.
     Returned,
-    /// `generate()` returns a stream whose only item is the error.
+    /// `call` returns a stream whose only item is the error.
     FirstStreamItem,
 }
 
 pub trait SidecarFixture {
-    type Engine: LLMEngine;
     type Protocol: Protocol;
     const GENERATE_OPENING: GenerateOpening;
     /// How the sidecar delivers a refusal it decides deterministically.
     const REJECTION: Rejection = Rejection::Returned;
 
     async fn start(control: Controller<Self::Protocol>, config: FixtureConfig) -> Self;
-    async fn engine(&self) -> Self::Engine;
+    /// A connection of the engine plugin to the fixture's server, with its one entry.
+    async fn engine(&self) -> Connected;
     fn eof_error() -> BackendError;
     /// A native stream that fails with UNAVAILABLE after its first tokens.
     fn read_error() -> BackendError {

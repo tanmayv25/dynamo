@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Build and run the mocker Rust backend — a full-fidelity mocked LLM
-# engine wrapped in the `LLMEngine` contract from `dynamo-backend-common`.
+# engine exposed as an engine plugin of the `dynamo-backend-common` connection interface.
 #
 # Build context MUST be the dynamo workspace root so Cargo can resolve all
 # workspace crates — see docker-compose.yml in this directory, which sets

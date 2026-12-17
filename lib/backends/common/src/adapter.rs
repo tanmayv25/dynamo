@@ -230,7 +230,7 @@ fn engine_shutdown_error() -> DynamoError {
 ///
 /// The runtime's `HealthCheckManager` fires canary requests as
 /// `SingleIn<serde_json::Value>` against whatever engine is registered for
-/// the endpoint name. The unified backend's network ingress operates on the
+/// the endpoint name. The network ingress of the sidecar host operates on the
 /// typed `PreprocessedRequest`, so we register this adapter alongside the
 /// network handler: it deserializes the JSON canary into `PreprocessedRequest`,
 /// hands it to the same `EngineAdapter`, and re-serializes the response.
@@ -817,7 +817,7 @@ mod tests {
         assert_eq!(
             abort_ct.load(Ordering::SeqCst),
             0,
-            "clean completion must not call engine.abort"
+            "clean completion must not run the abort of the call"
         );
     }
 
@@ -1545,7 +1545,7 @@ mod tests {
         }
     }
 
-    /// Cancellation before the first chunk must NOT fire `engine.abort()`
+    /// Cancellation before the first chunk must NOT run the abort of the call
     /// until the first chunk lands — early aborts orphan the prefill peer's
     /// NIXL transfer.
     #[tokio::test(start_paused = true)]
@@ -1562,7 +1562,7 @@ mod tests {
         assert_eq!(
             abort_calls.load(Ordering::SeqCst),
             0,
-            "decode worker must not call engine.abort before first-token"
+            "decode worker must not run the abort of the call before first-token"
         );
 
         release.notify_one();
@@ -1627,7 +1627,7 @@ mod tests {
             assert_eq!(
                 abort_calls.load(Ordering::SeqCst),
                 REQUESTS,
-                "every cancelled request must call engine.abort despite stream teardown"
+                "every cancelled request must run the abort of the call despite stream teardown"
             );
         }
     }
@@ -1733,7 +1733,7 @@ mod tests {
         assert_eq!(
             abort_calls.load(Ordering::SeqCst),
             0,
-            "stream drop before first-token must not fire engine.abort"
+            "stream drop before first-token must not run the abort of the call"
         );
     }
 
