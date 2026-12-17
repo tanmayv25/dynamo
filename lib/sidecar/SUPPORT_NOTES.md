@@ -6,21 +6,9 @@ SPDX-License-Identifier: Apache-2.0
 # Sidecar support notes
 
 > [!NOTE]
-> Sidecar integration is under active development. These notes can become out of date when Dynamo or a native engine changes.
+> These notes can become out of date when Dynamo or a native engine changes.
 
 Check the versions in your deployment.
-
-## vLLM
-
-The standard generation path requires one completion per request (`n=1`). It accepts image, video, and audio input. It does not accept prompt embeddings or per-request `mm_processor_kwargs`. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
-
-The sidecar forwards the router's KV hint to aggregated and prefill requests. The vLLM gRPC API carries each hint action's payload as a `google.protobuf.Struct`, whose numbers are doubles. A 64-bit block hash in `kv.fetch` is an example of an integer above 2^53. If a payload holds such an integer, the sidecar drops that action with a warning. The request runs without the action.
-
-Runtime weight updates require the engine to report support for weight updates. Sleep and wake controls require engine support for sleep mode. Configure speculative decoding in the native engine. Test each model, algorithm, routing, disaggregation, and telemetry combination separately.
-
-If an output stream closes early without an error, the sidecar treats the closure as a protocol error. Request migration does not retry this error. See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
-
-The sidecar follows vLLM's `readiness` gRPC health service, which reports whether vLLM takes new requests. vLLM 0.34.0 withdraws `readiness` while it is paused, asleep, or prepared for a checkpoint, and until a weight update finishes successfully, so a failed weight update keeps the worker out of routing until vLLM reports ready again. With fault tolerance on, vLLM's Rust front end also withdraws it while the engine is not `healthy` (vllm-project/vllm#69913, not in a vLLM release yet), so a faulted rank leaves routing until its recovery ends. While `readiness` reports NOT_SERVING, or the sidecar cannot read it after start (the service is gone, or its watch alone ended or failed; the sidecar reopens the watch every `--grpc-retry-interval-secs`), the sidecar removes its endpoint from discovery, keeps running, and finishes the requests it already accepted. When `readiness` reports SERVING again, the sidecar registers the endpoint again. Discovery follows `readiness` after a short delay, not at once: each change waits for any pause, sleep, resume, wake or discovery change in progress and makes one discovery call, and a call that fails or whose outcome is unknown is made again every second, so a request can still reach the worker just after `readiness` turns NOT_SERVING. What the sidecar guarantees is narrower: apart from the registration at start, it starts registering the endpoint only right after it reads that the latest `readiness` it has received is SERVING. At start, the sidecar registers the endpoint before it follows `readiness`, and removes it right after if `readiness` reports NOT_SERVING then. A pause or sleep through `/engine/control` keeps the endpoint out until its resume or wake, whatever `readiness` reports; if removing the endpoint before a pause or sleep fails, that control answers with an error and does not run, and can be retried. On a file-based discovery store, after a failed registration, such a retry can keep failing until `readiness` reports SERVING again or a resume or wake registers the endpoint. A resume or wake first waits for any pause, sleep, resume, wake or discovery change already in progress. It answers after vLLM's call and at most one discovery change of its own. If the latest `readiness` the sidecar has received at that point is SERVING, the endpoint is in discovery before the answer; otherwise it returns when `readiness` reports SERVING. A resume or wake whose vLLM call fails, or leaves vLLM asleep, keeps the endpoint out until a later resume or wake succeeds. Either way the frontend sees the change a moment later, so a request sent right after the answer can still get 503. If that registration fails, the resume or wake answers with an error; the sidecar retries at once and then every second while it follows `readiness`, and retrying the control also works. The model card stays registered, so while every worker of a model is withdrawn, the frontend still lists the model and answers its requests with 503 under round-robin and KV routing. At start, the sidecar retries a failed `readiness` check every `--grpc-retry-interval-secs` (1 s by default). Start fails only if the check still fails at the startup deadline (`--grpc-startup-deadline-secs`, 1800 s by default). A vLLM older than 0.34.0 has no `readiness` service; the sidecar then follows nothing and stays registered until engine loss or shutdown, as before. The standalone vLLM mocker server (`dynamo-vllm-mocker-server`) does not report `readiness` either. If vLLM's overall health (`""`) reports NOT_SERVING, which a fault-tolerance fault does not cause, or its watch ends or fails (for example when the connection to vLLM drops), the sidecar treats the engine as lost: it withdraws, drains, and exits with code 1.
 
 ## SGLang
 
@@ -60,50 +48,54 @@ SGLang's native gRPC server ends a stream with `DEADLINE_EXCEEDED` when it sends
 
 Request migration can retry a stream that closes early without an error. See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
 
-## TensorRT-LLM
-
-The standard generation path requires one completion per request (`n=1`). It accepts images, video, and audio when the engine reports support for them. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend. The sidecar returns output logprobs (token log probabilities). It does not return prompt logprobs.
-
-Compatible encoder-handoff builds support experimental image E+PD and E+P+D at TP/PP/CP=1.
-Dynamo carries encoder references and KV sessions; the engines transfer tensors through NIXL.
-In E+P+D, the router keeps image encoder handoffs on P; text requests can use conditional prefill bypass.
-These encoder-disaggregated topologies do not support Dynamo image-aware KV routing.
-Native prefix-cache reuse does not establish image-block overlap for Dynamo worker selection.
-See the [encoder-disaggregation launch guide](trtllm/launch/epd.md) for both topologies.
-
-The sidecar publishes routing-load snapshots. These are not the per-iteration Forward Pass Metrics (FPM) that load-based planning needs. Request migration does not retry an output stream that closes early without an error. It also does not retry KV-session or KV-transfer failures.
-
-Configure speculative decoding in the native engine. The sidecar passes generation output and native handoff data. Test each model, algorithm, routing, disaggregation, and telemetry combination separately.
-
-The aggregated launcher does not accept custom configuration files. Add `guided_decoding_backend: xgrammar` to your engine configuration. Then start the native engine directly.
-
-See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
-
 ## Direct mode
 
-In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the frontend runs the engine code the sidecar uses (`dynamo-sglang`) itself and dials each engine, so that engine's sidecar limits apply. Of the engines with a sidecar, direct mode supports SGLang's Rust server only, and adds the limits below. It also serves the experimental `policy-scheduler` backend, which has no sidecar; the [frontend configuration reference](../../docs/fern/pages/reference/components/frontend-configuration.mdx#direct-engine-mode) describes it.
+In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the frontend is the direct host. It connects the SGLang plugin (`dynamo-sglang`) to each engine itself. The sidecar connects the same plugin, so the limits of the [SGLang notes](#sglang) apply. `--direct-backend` names the engine type. Its default is `sglang`, the one engine type that Dynamo ships. The [frontend configuration reference](../../docs/fern/pages/reference/components/frontend-configuration.mdx#direct-engine-mode) describes the flags. Direct mode adds the limits below.
 
 - The frontend subscribes to each engine's ZMQ KV-event publisher itself. When an engine reports a publisher on a loopback address and its `--engine-url` names a host that is neither a loopback nor an unspecified address (`0.0.0.0`, `[::]`), the frontend subscribes at the `--engine-url` host, on the publisher's port. So for an engine on another host, bind the publisher on an address that port is reachable at from the frontend, such as `tcp://*:PORT`. A publisher bound on `tcp://127.0.0.1:PORT` is reached only when its engine is listed by a loopback or unspecified address (`0.0.0.0`, `[::]`) or a Unix socket: an engine on the frontend's own host that is listed by its routable address has the publisher looked for at that address, where it does not listen. A publisher on `ipc://` is reached only when the frontend is on the engine's host.
 - The frontend subscribes to every topic on a publisher's socket, not only the engine's topic.
 - A prefill engine's bootstrap host is a routable host the engine reports (its `host`, then its `dist_init_addr`), and otherwise the host in its `--engine-url`. If the engine reports a routable host, that host is used whatever its `--engine-url` says, so start the engine with a `--host` its decode engines can reach. If it reports only a loopback or wildcard host, list it by an address its decode engines can reach. `SGLANG_DISAGGREGATION_BOOTSTRAP_HOST` in the frontend's environment is not read, because it would name one host for every prefill engine.
-- The sidecar's flags and their environment variables are not read, so the sidecar's `--dyn-tool-call-parser`, `--dyn-reasoning-parser`, `--custom-jinja-template`, `--dyn-structural-tag`, `--grpc-connections` and gRPC timeout (`--grpc-*-secs`) settings cannot be set. Each engine is served with the sidecar's default settings and registered with the parsers the engine reports. The worker topology variables (`DYN_TOPOLOGY_ENABLED`, `DYN_KV_TRANSFER_DOMAIN`, `DYN_KV_TRANSFER_ENFORCEMENT`, `DYN_KV_TRANSFER_PREFERRED_WEIGHT`, `DYN_TOPOLOGY_MOUNT_PATH`) are still read, from the frontend's environment, and applied to every engine, so leave them unset on a direct frontend.
+- The sidecar's flags and their environment variables are not read, so the sidecar's `--dyn-tool-call-parser`, `--dyn-reasoning-parser`, `--custom-jinja-template`, `--dyn-structural-tag`, `--grpc-connections` and gRPC timeout (`--grpc-*-secs`) settings cannot be set. The frontend gives the plugin no parameters, so each engine is served with the default settings of the plugin and registered with the parsers the engine reports. The worker topology variables (`DYN_TOPOLOGY_ENABLED`, `DYN_KV_TRANSFER_DOMAIN`, `DYN_KV_TRANSFER_ENFORCEMENT`, `DYN_KV_TRANSFER_PREFERRED_WEIGHT`, `DYN_TOPOLOGY_MOUNT_PATH`) are still read, from the frontend's environment, and applied to every engine, so leave them unset on a direct frontend.
+- The engines are aggregated, prefill or decode engines. A direct frontend hosts no encode worker.
 - The engines are registered in the frontend's own in-process discovery, so other components, such as the planner, do not see them.
 - List one `--engine-url` per SGLang node. Each gRPC listener of a data-parallel node reports the node's whole listener table, so two listeners of one node are registered as two workers with the same capacity and separate load accounting.
 - Shutdown drains only the frontend. When the frontend shuts down, the engines keep serving the requests it admitted until the HTTP drain window ends. An engine restart or Pod deletion is not drained: it ends the streams the engine owns, and those requests continue on another engine only if request migration is on (`--migration-limit` greater than `0`) and the request is eligible.
-- Only the frontend's metrics exist. The frontend does not run the sidecar's worker, so the worker-side `dynamo_component_*` metrics, the lifecycle gauges, and the health-check canary are absent.
+- Only the frontend's metrics exist. The direct host is not a worker, so the worker-side `dynamo_component_*` metrics, the lifecycle gauges, the admission gate and the health-check canary are absent.
+
+## Not built on this branch
+
+The two hosts of this branch do less than the [design](../backends/DESIGN.md). Each host writes one `capability report` event to its log for each entry of a connection. The event says what is off, with these words.
+
+| Function | The sidecar | Direct mode |
+|---|---|---|
+| The frames payload and the JSON payload | Rows `frames_payload` and `json_payload`: `off: not built on this branch`. The host serves the tokens payload only | The same |
+| A call with many items in | Warning: `many items in: not built on this branch` | The same |
+| More than one entry for each engine | The host rejects the connection: `more than one entry for each engine is not built on this branch` | The same |
+| A connection with no entries (a follower node) | The host rejects the connection: `a connection with no entries is not built on this branch` | The same |
+| The load that the engine reports | Row `load`: `off: not built on this branch`. The host counts the calls in flight | The same |
+| The canary of the entry | Row `canary`: `off: not built on this branch`. When the health check is on (`DYN_HEALTH_CHECK_ENABLED`) and the operator set a canary payload (`DYN_HEALTH_CHECK_PAYLOAD`), the sidecar sends that payload, and the row is `on: the payload of the operator` | Row `canary`: `off: not built on this branch` |
+| Controls and updates of the engine | Row `controls`: `off: not built on this branch`. The host serves no route for a control | The same |
+| Model cards for the LoRA adapters of an entry | Row `lora_cards`: `off: not built on this branch` | The same |
+| LoRA load on a stock vLLM server | Row `lora_load_stock_vllm`: `off: not built on this branch` | The same |
+| KV events that the plugin pushes | Row `kv_events_pushed`: `on` | The host rejects the connection when KV routing is on: `KV events that the plugin pushes are not built on the direct host on this branch` |
+| A wake route for a held entry | No warning. The sidecar serves no control: see the row of the controls | Warning: `a held entry has no wake route on this branch` |
+| A call of a session that is bound to the replica, while the entry is on hold | The design sends this call to the entry on hold. The host takes the endpoint out of discovery while the entry is on hold, so the router places no call on the entry, also not a call of a bound session. The report has no row for it | The same |
+| The engines file | The sidecar reads no engines file in the design: it gets its settings from its flags | The frontend reads no engines file. It takes `--direct-backend` and `--engine-url`, and gives the plugin no parameters. The report has no row for it |
+
+The SGLang plugin gives one entry with the tokens payload and ZMQ KV events. It gives no load source, canary, controls or LoRA list, so its report has `off: the entry has no load source; the host counts the calls in flight`, `off: the entry has no canary` (when the canary of the operator does not run), `off: the entry has no controls` and `off: the entry has no LoRA list` for those rows.
 
 ## Operational limits
 
-Dynamo provides runtime metrics, logs, and request spans. Collect native engine metrics separately. The sidecars do not provide full tracing inside the engine. They do not provide full support for existing dashboards.
+Dynamo provides runtime metrics, logs, and request spans. Collect native engine metrics separately. The sidecar does not provide full tracing inside the engine. It does not provide full support for existing dashboards.
 
-The sidecars do not have a supported workflow for service-level agreement (SLA) autoscaling. The planner can discover workers in Kubernetes. The sidecars do not publish or forward per-iteration Forward Pass Metrics (FPM). The default load-based planner needs these metrics to make scaling decisions. Predictive scaling uses a separate code path. That path does not provide a supported autoscaling workflow for sidecars. See [Planner Limitations](../../docs/fern/pages/developer-guide/knowledge-base/modular-components/planner/overview.md#current-limitations).
+The sidecar does not have a supported workflow for service-level agreement (SLA) autoscaling. The planner can discover workers in Kubernetes. The sidecar does not publish or forward per-iteration Forward Pass Metrics (FPM). The default load-based planner needs these metrics to make scaling decisions. Predictive scaling uses a separate code path. That path does not provide a supported autoscaling workflow for the sidecar. See [Planner Limitations](../../docs/fern/pages/developer-guide/knowledge-base/modular-components/planner/overview.md#current-limitations).
 
-GPU Memory Service (GMS), checkpoint/restore, and shadow-engine failover require separate integration. A Dynamo engine container or upstream engine settings can provide components for these integrations. Each backend and deployment mode needs its own setup and tests. These requirements do not mean that every combination works.
+GPU Memory Service (GMS), checkpoint/restore, and shadow-engine failover require separate integration. A Dynamo engine container or upstream engine settings can provide components for these integrations. Each deployment mode needs its own setup and tests. These requirements do not mean that every combination works.
 
 The Kubernetes operator rejects sidecar mode with GMS, enabled checkpointing, or shadow-engine failover. This restriction applies to all engine images. Changing the engine image alone does not enable these operator-managed features. See the [sidecar deployment contract](../../docs/fern/pages/reference/kubernetes-api/dynamo-component-deployment.mdx#dynamo-sidecar-mode).
 
-To enable request migration, set `--migration-limit` to a value greater than `0`. Request migration is off by default. Eligible requests can retry connection failures, timeouts, and some interrupted streams. Retries continue from the tokens already sent to the client. Request migration excludes structured-output requests and requests pinned to a worker. Some engine errors cannot trigger request migration. See each engine's notes for the error restrictions. Request migration and shadow-engine failover are separate features.
+To enable request migration, set `--migration-limit` to a value greater than `0`. Request migration is off by default. Eligible requests can retry connection failures, timeouts, and some interrupted streams. Retries continue from the tokens already sent to the client. Request migration excludes structured-output requests and requests pinned to a worker. Some engine errors cannot trigger request migration. See the [SGLang notes](#sglang) for the error restrictions. Request migration and shadow-engine failover are separate features.
 
-During shutdown, the shared worker removes its registration. It then waits and releases its resources. Sidecars do not report when all engine work has stopped. The prefill worker therefore waits for a limited time. This wait does not prove that engine KV transfers are complete.
+During shutdown, the worker of the sidecar removes its registration. It then waits and releases its resources. The sidecar does not report when all engine work has stopped. The prefill worker therefore waits for a limited time. This wait does not prove that engine KV transfers are complete.
 
 Configure cache offloading in the native engine. Install any required plugin in the engine container. Running the sidecar in a separate process does not prevent caching inside the engine. Test offload-aware routing, storage tiers, and prefill/decode transfer combinations separately. A prefix-cache hit or KV event alone does not prove that these combinations work. Support for a feature does not mean that all model and feature combinations are verified.

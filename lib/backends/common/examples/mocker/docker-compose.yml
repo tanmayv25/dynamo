@@ -16,7 +16,7 @@
 #
 # DYN_LOG=debug is set on the frontend and backend services to surface
 # the debug-level lifecycle / cancellation / stream-complete traces
-# added in dynamo-backend-common. This is intentional for the demo —
+# of dynamo-backend-common. This is intentional for the demo —
 # DO NOT ship a production deployment with DYN_LOG=debug; the
 # per-request debug traces become noisy and expensive at scale. In
 # production, let DYN_LOG default to `info` (or scope via filters, e.g.

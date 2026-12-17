@@ -416,10 +416,8 @@ For image edits, these limits apply alongside the
   Environment variable: `DYN_DUMP_CONFIG_TO`
 </ParamField>
 
-<ParamField path="--health-check-payload" type="string" default="null">
-  Override the runtime health-check canary payload used by the unified backend's `Worker`. Accepts a JSON object string, for example `'{"token_ids": [1], "stop_conditions": {"max_tokens": 1}}'`, or a file reference prefixed with `@`, for example `@/path/to/payload.json`. Takes precedence over the engine's default `health_check_payload()`. Applies to the unified backend only.
-
-  Environment variable: `DYN_HEALTH_CHECK_PAYLOAD`
+<ParamField path="DYN_HEALTH_CHECK_PAYLOAD" type="string" default="null">
+  Override the health-check canary payload of a worker. Accepts a JSON object string, for example `'{"token_ids": [1], "stop_conditions": {"max_tokens": 1}}'`, or a file reference prefixed with `@`, for example `@/path/to/payload.json`. See [Active Canary Configuration](../observability/health-checks.mdx#active-canary-configuration).
 </ParamField>
 
 <ParamField path="--max-output-tokens" type="integer" default="null">

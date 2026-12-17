@@ -1,391 +1,176 @@
 # Backend Common (Rust)
 
-Shared runtime glue for Rust backends. `Worker` (runtime lifecycle)
-drives one of two engine traits, selected by request modality:
+`dynamo-backend-common` has the engine connection interface, the two hosts that
+serve an engine through it, and the services that run in a worker next to its
+engine.
 
-- `LLMEngine` — token pipeline. `generate` takes `PreprocessedRequest`
-  (`token_ids` in) and yields `LLMEngineOutput` (`token_ids` out), the
-  same types the rest of the Rust pipeline uses. Served through
-  `EngineAdapter`. A reference implementation lives at
-  `lib/backends/common/examples/mocker/`.
-- `RawEngine` — raw media pipeline (image/video/audio generation).
-  `generate` takes the forwarded request as `serde_json::Value` and
-  yields response objects as `serde_json::Value` — no tokenizer,
-  detokenizer, or KV cache. Served through `RawEngineAdapter`. The
-  contract is modality-neutral: a new media modality is a new
-  `RawEngine`, not a new framework path.
+An engine plugin connects Dynamo to one engine type. Its crate implements
+`EnginePlugin`, `EngineConnection` and `Serving<Tokens>`. A host calls them:
 
-A third trait is experimental and has no compatibility guarantee:
+- The sidecar host: the runner of `dynamo-sidecar-common` makes the connection
+  and gives its entry to a `Worker` (`src/worker.rs`), in a worker process
+  beside the engine.
+- The direct host (`src/direct.rs`): the frontend dials each engine itself and
+  serves the entry in its own process.
 
-- `ActionEngine` (`experimental::actions`) — robot action policies.
-  `generate` takes one bidirectional stream of opaque `ActionFrame`s per
-  client session and yields `ActionResponse`s; the engine owns the session
-  protocol. Only the direct-mode host (`direct.rs`) serves it: it dispatches
-  sessions in-process, with no adapter. The policy's card carries no routing
-  of its own, so the frontend's router mode applies, and discovery rejects an
-  action card under any mode except round-robin, random, and least-loaded: a
-  frontend that hosts one must refuse the other modes at startup. `dynamo.frontend`
-  does so by name, for `policy-scheduler` only; it does not check another engine
-  plugin's action engine (step 2 of
-  [`../plugins/AGENTS.md`](../plugins/AGENTS.md)). A `Worker` rejects one.
+A token call takes a `PreprocessedRequest` and gives `LLMEngineOutput` chunks:
+the same types that the rest of the Rust pipeline uses.
 
-`Worker` registration honours `WorkerConfig.model_input`: `LLMEngine`
-requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.
-`endpoint_types` parses `images`/`videos`/`audios` (→ `ModelType`) for
-the raw path alongside the LLM `chat`/`completions`/`embedding`/etc.
+[`../DESIGN.md`](../DESIGN.md) has the rules of the design. [`README.md`](README.md)
+is the guide for the author of a plugin. This file is the contract of the
+crate: read it before a change in the crate.
+
+## Layout
+
+| Module | Visible | What it has |
+|---|---|---|
+| `connection` | Public, re-exported at the crate root | The interface: `EnginePlugin`, `EngineTarget`, `HostKind`, `EngineConnection`, `EntryList`, `Entry`, `EntryServing`, `Description`, `TokenDescription`, `Shapes`, `ReleaseRule`, `KvEventSource`, `Payload`, `Tokens`, `Frames`, `Json`, `TokenHead`, `TokenInput`, `Serving`, `CallContext`, `AbortSlot` |
+| `plugins`, `plugins::resolve` | Public | The registry: `EnginePluginRegistry`, `EngineParameters`, `EngineParametersError`, `EnginePluginRegistryError`. `plugins::resolve` has what only a host names: `EnginePluginRegistryHostExt::resolve` |
+| `host` | Public | What the two hosts share: `limits` (the time limits and `Backoff`), `accept` (the accept checks), `hosted` (`connect_with_limit`, `HostedConnection`), `report` (`CapabilityReport`). `host::NOT_BUILT` is the text `not built on this branch` |
+| `worker` | Public | `Worker`, `WorkerConfig`, `RuntimeConfig`: the sidecar host for one entry |
+| `direct` | Public | The direct host: `serve_direct_engines`, `DirectEngineSpec`, `DirectEngineOptions`, `DirectDispatch` |
+| `adapter` | Private | The call wrapper of a host: `EngineAdapter`, `JsonProbeAdapter` |
+| `engine` | Public | `chunk::token`, `LLMEngineOutputExt`, `usage`, and the re-exports of the request and chunk types |
+| `error` | Public | `DynamoError`, `ErrorType`, `BackendError`, and the error constructors |
+| `args`, `disagg`, `structural_tag` | Public | `CommonArgs`, `DisaggregationMode`, `StructuralTagFlag` |
+| `transport` | Public | The connection to the native server of an engine: `GrpcEndpoint`, `HttpEndpoint`, `GrpcTransportConfig`, `GrpcChannelPool`, the gRPC status mapping, `Struct` and JSON conversion. The feature `tonic-v14` adds `transport::v14` and the `_v14` codecs |
+| `telemetry` | Public | `start_span` for a span with a name that is made at run time |
+| `testing` | Public, behind the feature `testing` | The conformance suite of a plugin, one token call with no host, the fake plugin |
+| `admission_gate`, `first_token`, `kv_publisher` | Public | [Worker-side services](#worker-side-services) |
+| `metrics`, `publisher`, `rl`, `topology` | Private | The lifecycle gauges, the KV publisher setup of `Worker`, the RL endpoint, the topology of the worker |
+| `validate` | Private, debug builds only | The stream validator of the call wrapper |
+
+The crate never depends on `dynamo-llm`, `dynamo-mocker` or `dynamo-telemetry`.
+`dynamo-llm` depends on this crate.
+
+`examples/mocker/` is a workspace member of its own (`dynamo-mocker-backend`):
+`autoexamples` is off.
 
 ## Worker-Side Services
 
-Besides the engine contract and `Worker`, this crate owns `admission_gate`, `first_token`, and `kv_publisher` (including `worker_query_endpoint`). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`; cross-process wire formats, subjects, and metrics follow the [N-2 rules](../../frontend/llm/AGENTS.md#n-2-worker--frontend-compatibility).
+This crate owns `admission_gate`, `first_token` and `kv_publisher` (with
+`worker_query_endpoint`). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md)
+before a change in `kv_publisher/`. Cross-process wire formats, subjects and
+metrics follow the [N-2 rules](../../frontend/llm/AGENTS.md#n-2-worker--frontend-compatibility).
 
-## Engine Lifecycle
+| Service | What it does | Who uses it |
+|---|---|---|
+| `admission_gate` | One admission gate for each backend worker. A request holds capacity from its admission to the end of its stream | `Worker` makes the gate for its component before it publishes the model, and wraps the call wrapper in an `AdmissionEngine`. A release request of an entry with `ReleaseRule::EncoderResult` passes a full gate. The canary of the operator calls the call wrapper directly, with no admission. The direct host has no admission gate |
+| `first_token` | The first-token notification of a call: `FirstTokenNotifier`, `FirstTokenSource` | The call wrapper notifies at the first chunk with tokens. `Worker` makes a `FirstTokenSource` only when KV routing is on |
+| `kv_publisher` | `KvEventPublisher`, the ZMQ listener and its recovery, the worker metrics publisher, the worker query endpoint | `Worker` makes one publisher for each `KvEventSource` of the entry (`publisher.rs`), when KV routing is on. A ZMQ source gets a subscriber. A pushed source gets the publisher through its `on_ready` |
+| `metrics` (private) | The lifecycle gauges of the sidecar host: `cleanup_time_seconds`, `drain_time_seconds`, `model_load_time_seconds` | `Worker` sets `model_load_time_seconds` to the time of the `connect` that gave the connection |
 
-```text
-construct -> start(worker_id) -> setup_metrics -> generate/abort -> is_quiescent -> cleanup
-    |               |                  |                |             |         |
-parse args,    start engine,    wire Prometheus    serve requests drain-poll  shutdown,
-return engine  return metadata  (optional)         (concurrent)   predicate   release
-```
+## The interface
 
-The trait has twelve methods. The constructor is NOT on the trait — each
-backend exposes its own inherent one that returns `(Self, WorkerConfig)`:
-`connect(options)` from typed options in `dynamo-sglang`, `dynamo-vllm`, `dynamo-trtllm` and `dynamo-lpx`,
-or a sync `from_args(argv)` as in the example.
-This keeps the trait fully object-safe without a `where Self: Sized`
-opt-out and lets `run.rs` stay non-generic.
+| Unit | Method | Rule |
+|---|---|---|
+| `EnginePlugin` | `hosts()` | The hosts that the plugin supports |
+| | `validate(&EngineParameters)` | Checks the parameters of the operator. The default accepts each parameter |
+| | `connect(&EngineTarget)` | Gives a whole `Box<dyn EngineConnection>` or a `DynamoError` |
+| `EngineConnection` | `entries()` | The entries, one time. A second call gives an empty list |
+| | `lost()` | Resolves one time, for the whole engine. The default never resolves |
+| | `close()` | Closes the client. A second call does nothing |
+| `Serving<P>` | `call(head, input, ctx)` | One call: `P::Head` and `ItemStream<P::In>` go in, `P::ReplyHead` and `ReplyStream<P::Out>` come out |
 
-- `start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError>` —
-  interior mutability over `&self` so `Arc<dyn LLMEngine>` can drive
-  the lifecycle. `worker_id` is an opaque runtime-allocated identifier;
-  most engines ignore it. Backends needing a stable cluster-wide key
-  (e.g. TRT-LLM's `disagg_machine_id` snowflake) derive from it.
-- `setup_metrics(&self, ctx: MetricsCtx<'_>) -> Result<MetricsBindings, DynamoError>` —
-  optional, default returns empty `MetricsBindings`. Single hook for
-  both foreign-registry expfmt bridging (side effect on `ctx.metrics`)
-  AND the engine-side `dynamo_component_*` declaration: returns
-  `dp_ranks` (which ranks the engine will publish snapshots for) plus
-  an optional `on_publisher_ready` closure the framework invokes with
-  the constructed `SnapshotPublisher`. See **KV-aware Routing &
-  Component Metrics** below for the push contract.
+The payload sets the four types of a call:
 
-  Framework-owned lifecycle gauges
-  (`dynamo_component_{cleanup_time_seconds,drain_time_seconds,model_load_time_seconds}`)
-  are emitted by `Worker` independent of this method. The Worker
-  constructs `LifecycleGauges` after `engine.start()` succeeds, seeds
-  `model_load_time` with the elapsed `start()` time, and observes
-  cleanup/drain during shutdown.
-- `generate(&self, request, ctx: GenerateContext) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError>`
-  — streaming inference. `GenerateContext` derefs to
-  `dyn AsyncEngineContext` (`ctx.stopped()`, `ctx.is_stopped()`,
-  `ctx.id()` work transparently); it additionally exposes
-  `notify_first_token()` for decode-mode requests. Author returns a
-  plain stream; the framework wraps it in `Annotated` and plumbs
-  cancellation.
-- `abort(&self, ctx: Arc<dyn AsyncEngineContext>)` — optional, default
-  no-op. Note the type asymmetry: `generate` takes `GenerateContext`,
-  `abort` takes the unwrapped `Arc<dyn AsyncEngineContext>`. Called by
-  the framework ONLY when `ctx.stopped()` or `ctx.killed()` fires
-  during an active request — NOT on silent stream drops (TCP reset,
-  consumer-side timeout, etc.). For per-request cleanup that must run
-  on ANY drop path (releasing a scheduler slot, freeing an engine
-  handle), put the release logic inside the `generate` stream body
-  using RAII; use `abort` only for out-of-band notifications (e.g.
-  telling a remote scheduler to cancel compute early).
-- `is_quiescent(&self) -> Result<Option<bool>, DynamoError>` — optional,
-  default `Ok(None)`. Whether in-flight KV transfers are done so GPU memory
-  can be released. Polled **only on prefill workers**, every
-  `DRAIN_POLL_INTERVAL_S` between the grace period and `cleanup`:
-  `Ok(Some(true))` exits the loop; `Ok(Some(false))`/`Ok(None)`/`Err`
-  keep polling until the budget expires. Budget = `DYN_PREFILL_DRAIN_TIMEOUT_S`
-  (default 30s) capped at `graceful_shutdown_timeout - CLEANUP_RESERVE_S`.
-  The default `Ok(None)` never frees KV early — vLLM and TRT-LLM keep it (no
-  reliable idle signal); SGLang overrides it by counting in-flight prefill
-  streams. The mode-gate, poll loop, and SIGTERM/SIGINT ownership live in the
-  `Worker`.
-- `engine_lost(&self) -> DynamoError` — optional, default never resolves.
-  Resolves once the engine can no longer serve. The `Worker` then shuts down
-  as on SIGTERM (withdraw, grace period, drain, `cleanup`) and returns this
-  error, so the process exits and its supervisor restarts it. `RawEngine`
-  has the same method, and the `Worker` watches it the same way.
-- `readiness(&self) -> Option<watch::Receiver<bool>>` — optional, default
-  `None`. For an engine that stays alive while it takes no new requests
-  (paused, asleep); publish `false` whenever the engine cannot tell. The
-  `Worker` keeps the receiver once its engine routes open and reads the
-  latest value, under the lock that orders discovery changes, at every
-  decision to register. Guarantee: apart from the registration at start, it
-  starts registering only right after reading that the value is `true`, no
-  pause or sleep control holds the endpoint out (only its resume or wake
-  lifts that) and shutdown has not begun. Eventual, not at once: discovery
-  follows the value one discovery call at a time, a call that fails or
-  whose outcome is unknown is made again (at once after a control, every
-  second while it fails), and a request can still reach a worker that has
-  just turned `false`; the endpoint registered at start is withdrawn right
-  after if the value is `false` then. A resume or wake first waits for the
-  lock (held through any pause, sleep, resume or wake control's engine call
-  and any discovery call in progress), then answers after its engine call
-  and at most one discovery call. It registers the endpoint before
-  answering only if the latest value is `true` by then; otherwise the
-  endpoint returns when the value turns `true`. A resume or wake whose
-  engine call fails, or leaves the engine asleep, keeps the hold: the
-  endpoint stays out until a later resume or wake succeeds. The frontend sees a
-  registration a moment later, so a 200 does not mean the worker is
-  routable yet. A failed registration answers with an error and, while the
-  `Worker` follows the value, is retried at once; a failed removal before a
-  pause or sleep answers with an error, and the control does not run. On a
-  file-based discovery store, after a failed registration, that retry can
-  keep failing until the value turns `true` again or a resume or wake
-  registers the endpoint. Dropping the sender keeps the last value in
-  force; the `Worker` retries a failed call, then stops following. vLLM
-  reports it when it serves the `readiness` gRPC health service (vLLM
-  0.34.0 and later).
-- `cleanup(&self) -> Result<(), DynamoError>` — called exactly once.
-  Runs after `start()` returns Ok on shutdown (even if registration /
-  serve fails), **and** after `start()` raises — so implementations
-  must be null-safe against partial state (inner LLM, sockets,
-  background tasks). Must also be idempotent: a second call after a
-  successful first returns `Ok(())` without re-entering teardown. The
-  conformance kit pins both — `CleanupWithoutStartFailed` and
-  `SecondCleanupFailed`.
-- `health_check_payload(&self) -> Result<Option<Value>, DynamoError>` —
-  optional, default `Ok(None)`. Canary payload the runtime sends through
-  `generate` to actively probe an idle endpoint; `None` disables active
-  probing. Operator overrides (`DYN_HEALTH_CHECK_PAYLOAD` / `WorkerConfig`)
-  take precedence.
-- `supported_controls(&self) -> Result<Vec<String>, DynamoError>` —
-  optional, default empty. Semantic engine-control keys this engine
-  advertises (e.g. `start_profile`, `sleep`, `wake_up`). The Worker maps
-  each onto a `/engine/control/{key}` route via `register_engine_controls`.
-- `engine_control(&self, control: String, body: Value) -> Result<Value, DynamoError>` —
-  optional, default returns a `status:"error"` body. Dispatches one
-  advertised control. Returning a `status:"error"` body is HTTP 200 at the
-  `/engine/*` layer (it 5xx's only when this *raises*).
-- `supported_updates(&self) -> Result<Vec<String>, DynamoError>` —
-  optional, default empty. A sibling surface to `supported_controls` for
-  ops that mutate engine-managed assets rather than the serving lifecycle
-  (e.g. vLLM dynamic LoRA `load_lora` / `unload_lora` / `list_loras`). Kept
-  separate so LoRA doesn't inflate the control surface. The Worker maps
-  each onto a `/engine/update/{key}` route via `register_engine_updates`
-  (no quiesce/resume policy — updates never toggle discovery).
-- `engine_update(&self, update: String, body: Value) -> Result<Value, DynamoError>` —
-  optional, default returns a `status:"error"` body. Dispatches one
-  advertised update; same HTTP-200-on-`status:"error"` semantics as
-  `engine_control`.
-- `on_endpoint_ready(&self, endpoint: Endpoint) -> Result<(), DynamoError>` —
-  optional, default no-op. The Worker hands the engine its serving
-  `Endpoint` exactly once, after it exists and **before**
-  `register_engine_controls` / `register_engine_updates` (so `/engine/*`
-  can't fire before the engine has the endpoint). A failure is **fatal to
-  startup**. Engines that publish their own discovery records stash it
-  (e.g. vLLM dynamic LoRA via `register_model` / `unregister_model`).
-  Mirrors the `on_publisher_ready` handoff idiom.
+| Payload | Head | Item in | Reply head | Item out |
+|---|---|---|---|---|
+| `Tokens` | `TokenHead` | `TokenInput` | `()` | `LLMEngineOutput` |
+| `Frames` | `FrameHead` | `Frame` | `FrameReplyHead` | `Frame` |
+| `Json` | `JsonHead` | `serde_json::Value` | `()` | `serde_json::Value` |
 
-## Contract for `generate`
+`Entry`, `Description` and `EngineTarget` are `#[non_exhaustive]`. A new
+optional part of an entry is a new field with a `with_*` method.
 
-The stream item type is `Result<LLMEngineOutput, DynamoError>`.
+## Rules that a plugin keeps
 
-Exactly one **terminal item** must be the last item yielded. A terminal
-item is either:
+These rules are the contract between a plugin and a host. A change in a host
+must keep them. The rustdoc of `src/connection/` has the same rules.
 
-  * `Ok(chunk)` with `finish_reason = Some(...)`, or
-  * `Err(dynamo_err)` carrying a typed mid-stream failure.
+### `validate`
 
-Non-terminal items are `Ok(chunk)` with `finish_reason` unset. Terminal
-`Ok` chunks may carry tokens (the final tokens of the completion) or be
-empty — the contract is that `finish_reason` (or an `Err`) marks the end.
+- It gets the parameters only, and does not connect to the engine.
+- A plugin that reads its parameters in `connect` reads them in `validate`
+  too, so that a wrong parameter stops the start of the host.
+- A check that also reads the worker settings of the target is in `connect`,
+  with the class invalid argument.
 
-`completion_usage` on a terminal `Ok` chunk is optional (but recommended —
-the OpenAI frontend aggregates it when present).
+### `connect`
 
-In debug builds, the framework wraps the stream in a validator that
-panics on violations — loud failures in dev and test, compiled out in
-release.
+- It returns a whole connection or an error. Nothing half-built crosses the
+  interface.
+- Each call reads the engine again.
+- An error says that the engine does not serve at this time. An error with the
+  class invalid argument is a configuration error
+  (`host::accept::is_configuration_error`: `ErrorType::InvalidArgument` or
+  `ErrorType::Backend(BackendError::InvalidArgument)`).
+- Each error has one class. An error with no class counts as cannot connect.
+- It ends at `target.connect_timeout` at the latest.
+- The host can drop the future at an await. The plugin must then release what
+  it started. A task that `connect` starts lives on after the drop: start it
+  after the last await, or give it a guard that stops it on drop.
+- Read `target.host` only for what depends on the process that hosts the
+  engine, and read it in one place. The SGLang plugin reads it one time, for
+  the bootstrap host fallback of a prefill engine.
 
-Rule the validator enforces:
+### The connection
 
-1. No item may be yielded after a terminal item (terminal `Ok` chunk or `Err`).
+- `entries()` gives the entries one time (`EntryList`).
+- Two entries of one connection have different endpoint names.
+- `lost()` resolves when the connection ends, or when what `connect` reported
+  can be stale. The host drops the future when it stops for a different
+  reason: `lost` releases no resource.
+- `close()` closes the client and does not stop the engine. A second call does
+  nothing. The host ends each open call before `close`.
+- A connection that the host drops with no `close` releases what it started,
+  in the `Drop` of the connection type or of a value that only the connection
+  owns.
 
-The validator does **not** enforce "stream must end with a terminal
-chunk" — a stream may end early for legitimate reasons (adapter breaks
-on cancellation before the engine's final yield). The conformance kit
-catches the missing-terminal case with `ConformanceFailure::NoTerminalChunk`,
-so run it against your engine to confirm end-of-stream correctness.
+### An entry
 
-Engines **must** poll `ctx.is_stopped()` between yields and, on
-cancellation, emit a terminal chunk whose `finish_reason` is
-`FinishReason::Cancelled`. The conformance kit enforces this — any
-other `finish_reason` after cancellation (`Length`, `Stop`, etc.) is
-treated as the engine ignoring the cancel signal. The framework also
-runs an out-of-band monitor that calls `engine.abort(ctx)` when either
-`stopped()` or `killed()` fires — this is for releasing engine-side
-resources (KV slots, scheduler entries) and runs concurrently with the
-in-stream cancel check.
+- `Description::served_name()` is not empty.
+- `Description::shapes` has at least one direction in and at least one
+  direction out.
+- A tokens entry has `ModelInput::Tokens`.
+- An entry with a KV event source has a `kv_cache_block_size`.
+- An entry gives its KV event sources always. The host uses them only when
+  `worker.enable_kv_routing` is true.
+- `readiness` false is a hold. An engine on hold refuses a call that still
+  arrives with `ErrorType::WorkerUnavailable` (`error::worker_unavailable`).
 
-## Output construction
+### `call` on the tokens payload
 
-Non-terminal chunks use `chunk::token(id)`. Terminal chunks use the
-upstream `LLMEngineOutput` constructors, optionally chained with the
-`LLMEngineOutputExt` fluent setters:
+- `head.join_first(&mut input)` gives the whole `PreprocessedRequest`. A
+  stream in with no item is an invalid argument.
+- The last item out is a chunk with a finish reason, or an `Err`. No item
+  follows it.
+- After a cancel the last chunk has the finish reason cancelled.
+- An entry with the role encode gives one last chunk with an object
+  `encoder_result` and no tokens. A release request
+  (`request.is_encoder_result_release()`, only with
+  `ReleaseRule::EncoderResult`) and a probe (`ctx.is_probe()`) end with one
+  last chunk with no encoder result.
+- The host calls the first-token notification at the first chunk with tokens.
+  A plugin that sees the first token on a path of its own calls
+  `ctx.notify_first_token()`, or `notify()` on a clone of
+  `ctx.first_token_notifier()`. The signal fires one time for the call.
+- The stream out reads `ctx.is_stopped()` or `ctx.stopped()` between two items.
+- The plugin gives the abort of the call with `ctx.on_abort(..)` before `call`
+  returns. An abort that the stream out gives later can be lost: `on_abort`
+  then logs the warning `the abort of the call came after its cancel; the
+  engine was not told to stop`.
+- The host does not run the abort when the stream out is only dropped. The
+  `Drop` of the stream releases what the call holds.
+- The plugin does not make the engine-shutdown error of a connection that
+  ends. The call wrapper does.
+- The stream out is `'static`.
 
-```rust
-use dynamo_backend_common::{chunk, LLMEngineOutput, LLMEngineOutputExt, usage};
+### Errors
 
-// Non-terminal
-yield Ok(chunk::token(id));
-
-// Length-terminated with final token(s) and usage stats.
-yield Ok(LLMEngineOutput::length()
-    .with_tokens(vec![final_id])
-    .with_usage(usage(prompt_len, n)));
-
-// Cancellation with partial-usage stats.
-yield Ok(LLMEngineOutput::cancelled()
-    .with_usage(usage(prompt_len, generated)));
-
-// Typed mid-stream error — preserves BackendError variant downstream.
-yield Err(dynamo_backend_common::error::invalid_argument("bad request"));
-
-// Also available upstream: LLMEngineOutput::stop(), LLMEngineOutput::error(msg).
-```
-
-`completion_usage` on the terminal chunk is optional — the frontend
-aggregates it when present. `usage(prompt, completion)` computes
-`total_tokens` for you (saturating on overflow).
-
-## Design Constraints
-
-- **ZERO duplication across engine implementations.** Before writing
-  logic inside an `LLMEngine` impl, check whether the same logic already
-  exists in another engine. If it does, extract into `Worker` or a
-  shared utility.
-
-- **One `Worker`, one engine trait per modality.** `Worker` owns
-  runtime lifecycle. `LLMEngine` (token) and `RawEngine` (raw media)
-  own inference; they share the same lifecycle methods and `Worker`
-  drives both via the `EngineKind` forwarders. No intermediate traits
-  or mixins between an engine trait and a concrete backend. A new media
-  modality is a new `RawEngine`, not a new trait or a new `EngineKind`
-  variant.
-
-  `EngineKind` is public and `#[non_exhaustive]`: a `DirectEngineFactory`
-  returns an `EngineBuild` carrying one, so it is how an engine of any kind
-  reaches the direct-mode host. The two hosts share the enum and each serves a subset: `Worker`
-  serves `Llm` and `Raw` (it is built with `new`, `new_raw` or `from_kind`,
-  and `run` and `run_with_drt` reject a kind it does not serve), and the
-  direct-mode host serves `Llm` and `Action`.
-  A host rejects a kind it does not serve as a configuration error
-  (`validate_model_input`, `validate_direct_engine`), and the forwarders
-  carry an arm for every kind. That is deliberate: one enum is the one
-  place a kind is added, and a host starts serving another kind without a
-  second type.
-
-  An experimental engine kind is the exception to "not a new trait or
-  variant": its trait has its own file under `experimental/`, declared in
-  `experimental.rs` and imported by name, with no compatibility guarantee,
-  and it has its own `EngineKind` variant until it is ready to join
-  `engine.rs`. This follows the router's
-  `plugins::experimental` convention
-  ([`lib/router/kv-router/AGENTS.md`](../../router/kv-router/AGENTS.md)).
-
-  **Why the two traits repeat the lifecycle signatures (no shared
-  `LifecycleEngine` supertrait):** Python expresses "shared lifecycle,
-  divergent `generate`" via inheritance (`BaseEngine`); Rust uses two sibling
-  traits + the `EngineKind` enum — idiomatic for a small variant set. A
-  supertrait would dedupe the seven lifecycle signatures but split every engine
-  `impl` (PyO3 bridge, mocker, conformance kit, test mocks) in two, and the
-  lifecycle set is closed/stable so that edit cost is paid ~never. The
-  asymmetry (Python inheritance ↔ Rust enum) is intentional. Mapping: Python
-  `BaseEngine` ≡ the lifecycle methods both traits declare; `isinstance`
-  routing ≡ the `EngineKind` match.
-
-- **Object-safe trait.** `Arc<dyn LLMEngine>` must work. All methods
-  take `&self`. Constructors are backend-specific, not on the trait.
-
-- **Non-generic `Worker`, `EngineAdapter`, and `run()`.** All hold
-  `Arc<dyn LLMEngine>`. This is load-bearing for the PyO3 path:
-  `components/src/dynamo/common/backend/worker.py` is a thin shim
-  over `dynamo._core.backend.Worker` (this crate), so Python engines
-  plug in through the same `Arc<dyn LLMEngine>` slot via a
-  `PyLLMEngine` adapter.
-
-- **Reuse `DynamoError`.** Trait methods return `DynamoError`
-  (`dynamo_runtime::error`), the workspace-wide standardized error.
-  Engine-originated failures use `ErrorType::Backend(BackendError::X)`
-  where `BackendError` is the runtime's nested category enum. No custom
-  error types on a path that reaches a request. The error types this crate
-  does define stay off that path:
-  - The engine plugin API (`plugins.rs`) returns `EnginePluginRegistryError`
-    and `EngineProviderError` when an engine type is registered or resolved
-    at startup, as the router plugin registry does, so that a host can tell
-    an unknown engine type from one that does not support it. Each host
-    turns them into its own startup error. A plugin's factory and its
-    engine return `DynamoError` like any other engine.
-  - The conformance kit reports `testing::ConformanceFailure`.
-  - Private enums classify a failure inside one module: `RecoveryError`
-    in `kv_publisher/zmq_recovery.rs` and `ProbeError` in `direct.rs`.
-
-## Disaggregated Serving
-
-`DisaggregationMode` (`disagg.rs`) is metadata carried on `WorkerConfig`.
-`Aggregated` is the default and keeps existing callers unchanged.
-`CommonArgs` (`args.rs`) exposes the `--disaggregation-mode` flag (env
-`DYN_DISAGGREGATION_MODE`) so engines that flatten `CommonArgs` get the
-flag automatically.
-
-What the **`Worker`** does with the mode at registration time:
-
-- `Prefill` → register with `ModelType::Prefill` (legacy marker bit, no
-  OpenAI surface — dual-emitted for cross-version compat) and
-  `WorkerType::Prefill` regardless of `endpoint_types`, so the frontend's
-  `PrefillRouter` targets it via `worker_type`.
-- `Decode` → keep `endpoint_types` and honor `enable_local_indexer`
-  for declared KV event sources, including their recovery endpoints.
-- `Aggregated` → register with the parsed `endpoint_types`.
-
-What an **`LLMEngine`** does with the mode (engine-side dispatch in
-`generate`): see `examples/mocker` for a worked reference. The mocker
-stamps a synthetic `disaggregated_params` payload on the prefill terminal
-and rejects decode requests that arrive without `PrefillResult`. Real
-engines run an analogous protocol with their own KV transfer transport.
-
-`is_quiescent` is the prefill shutdown predicate: the `Worker` drains
-**prefill workers by default** (waiting the full budget) and polls
-`is_quiescent` only to exit early — return `Some(true)` once in-flight
-NIXL/KV transfers are done, `Some(false)` while they're pulling. The
-`Worker` owns the mode-gate, the poll loop, and the timeout. Engines that
-can't introspect leave the default `Ok(None)` (wait the budget);
-aggregated/decode engines are never polled (drain is prefill-only).
-
-`PrefillResult` and `BootstrapInfo` are re-exported from
-`dynamo-backend-common` so engines don't need a separate `dynamo-frontend-protocols`
-dep just to read these fields off `PreprocessedRequest`.
-
-## Adding a New Engine
-
-1. Create the engine as a library crate depending on `dynamo-backend-common`, under `lib/backends/<backend>/`, beside `dynamo-sglang`, `dynamo-vllm`, `dynamo-trtllm` and `dynamo-lpx`. Do **not** place Rust crates under `components/src/dynamo/` — that tree is the Python package namespace.
-2. In `src/engine.rs`: `struct YourEngine; impl LLMEngine for YourEngine`, plus an inherent constructor that takes typed options: `impl YourEngine { pub async fn connect(options: YourEngineOptions) -> Result<(Self, WorkerConfig), DynamoError> }`. The options carry the caller's base `WorkerConfig`, and `connect` fills in what the engine reports; `DisaggregationMode::registration_component()` gives the component the role registers under. The options type has `pub fn validate(&self) -> Result<(), DynamoError>`, which rejects settings the engine cannot serve (it calls `self.transport.validate()`), and `connect` calls it first. The crate does not parse a command line or use `clap` (see [`lib/backends/AGENTS.md`](../AGENTS.md)).
-3. Implement `start`, `generate`, `cleanup` (required) and `abort` (optional).
-4. Put the command line and `src/main.rs` in a separate binary crate: `lib/sidecar/<backend>/` for an engine that runs behind a sidecar. Its `Args` flatten `SidecarArgs`, and an `engine_options()` method maps them to the engine's options; `CommonArgs::worker_config()` gives the `WorkerConfig` that the common flags describe. `main` validates the options before the runtime starts, then hands the runtime settings and the `connect` future to the shared sidecar runner:
-   ```rust
-   fn main() -> anyhow::Result<()> {
-       let options = <Args as clap::Parser>::parse().engine_options();
-       options.validate()?;
-       dynamo_sidecar_common::run((
-           options.worker.runtime.clone(),
-           YourEngine::connect(options),
-       ))
-   }
-   ```
-   The sidecars Dynamo ships do not call `connect` themselves: each builds through its engine plugin's factory and calls `dynamo_sidecar_common::run_engine(engine_bootstrap(factory, url, worker))`. To serve the engine from a `--direct` frontend, or to build its sidecar through the same factory, register it as an engine plugin: see [`../plugins/AGENTS.md`](../plugins/AGENTS.md).
-5. Use `engine.rs` from `lib/backends/common/examples/mocker/` as a template for the `LLMEngine` implementation. That example is one self-contained binary, so it parses its own arguments in `from_args(argv)` and its `main.rs` calls `dynamo_backend_common::run(Arc::new(engine), config)`.
-6. Run the conformance test kit (see Testing below) against your engine.
-
-## Error Handling
-
-Engines return `DynamoError` from `start`, `generate`, `cleanup`, and
-their constructor. Build one with the constructors in `error.rs`
-(`invalid_argument`, `engine_shutdown`, `cannot_connect`,
-`connection_timeout`, `stream_incomplete`), or with `backend_error` for a
-category that has none:
+Each error is a `DynamoError`. An error of a plugin uses
+`ErrorType::Backend(BackendError::X)`. Build it with the constructors of
+`error.rs`:
 
 ```rust
 use dynamo_backend_common::BackendError;
@@ -395,268 +180,531 @@ return Err(invalid_argument(format!("bad param: {reason}")));
 return Err(backend_error(BackendError::Unknown, "engine returned no output"));
 ```
 
-**Convention: all errors emitted from backend-common and from engine
-implementations use `ErrorType::Backend(BackendError::X)`.** From the
-frontend/router's perspective, everything bubbling up through the
-backend layer has originated "from the backend" — the internal split
-between Worker framework code and engine implementation code is not
-visible (or relevant) outside the backend. Top-level `ErrorType::X`
-variants are reserved for non-backend code paths (pipeline transport,
-frontend parsing, router scheduling).
+The constructors are `backend_error`, `invalid_argument`, `engine_shutdown`,
+`cannot_connect`, `connection_timeout`, `stream_incomplete` and
+`worker_unavailable`.
 
-Two constructors in `transport/status.rs` are exceptions: `transport::cancelled()` builds `ErrorType::Cancelled`, and a gRPC `UNIMPLEMENTED` status maps to `ErrorType::NotImplemented`. A gRPC `CANCELLED` status still maps to `BackendError::Cancelled`.
+These errors of this crate do not use `ErrorType::Backend`:
 
-Common nested categories: `BackendError::InvalidArgument` (engine or
-setup rejected the input), `BackendError::CannotConnect` (can't reach
-discovery / a dependency), `BackendError::EngineShutdown` (engine
-failed to start / crashed), `BackendError::Unknown` (uncategorized),
-`BackendError::StreamIncomplete` (stream ended before the engine
-could finish), `BackendError::Cancelled`, `BackendError::ResponseTimeout`,
-`BackendError::Disconnected`, `BackendError::ConnectionTimeout`.
+- `error::worker_unavailable` builds `ErrorType::WorkerUnavailable`.
+- `transport::cancelled(message)` builds `ErrorType::Cancelled`.
+- The status mapping of `transport` (`status_to_dynamo`) gives
+  `ErrorType::NotImplemented` for a gRPC `UNIMPLEMENTED` status. A gRPC
+  `CANCELLED` status maps to `BackendError::Cancelled`.
+- The direct dispatch (`direct.rs`) gives `ErrorType::CannotConnect` for an
+  engine that is not serving, and `ErrorType::ResponseTimeout` when the engine
+  does not open its stream out in the establish time limit of the request, as
+  the request plane does.
+- The admission gate gives `ErrorType::WorkerOverloaded` or
+  `ErrorType::WorkerRankOverloaded` for a call that it refuses, and
+  `ErrorType::Cancelled` for a call that was cancelled before the gate
+  admitted it.
 
-Mid-stream errors have two equivalent terminal forms:
+An error in the stream out has two forms:
 
-  * **Typed** (preferred): yield `Err(DynamoError)` from the stream.
-    Forwarded as `Annotated::error` with the `ErrorType::Backend(...)`
-    variant preserved end-to-end. Use this when the failure category
-    matters to the caller (e.g. `BackendError::InvalidArgument` vs.
-    `Disconnected`).
-  * **String**: yield `Ok(LLMEngineOutput::error(msg))`. Convenient for
-    pure message-level failures. Loses the typed `BackendError` variant.
+- An `Err(DynamoError)` item. The class goes to the caller as it is.
+- `Ok(LLMEngineOutput::error(message))`. This form has no class.
 
-## KV-aware Routing & Component Metrics
+The error types of this crate that are not a `DynamoError` are not on the path
+of a request:
 
-Two engine-declared surfaces; both are **push-driven** — engines call into
-framework-owned publishers from their natural producer thread. No tokio
-poll task, no snapshot-fn latency ceiling, no GIL on the framework side.
+- `EnginePluginRegistryError` and `EngineParametersError` (`plugins.rs`): the
+  registration and the resolution of an engine type, when a host starts.
+- `host::accept::Rejection`: why a host does not serve a plugin or a
+  connection. As a `DynamoError` it has the class invalid argument.
+- `testing::ConformanceFailure`: the result of the conformance suite.
+- `RecoveryError` in `kv_publisher/zmq_recovery.rs`: private to its module.
 
-- `kv_event_sources() -> Vec<KvEventSource>` — KV cache event
-  descriptors, one per data-parallel rank. Drives the router's prefix
-  cache.
-- `setup_metrics(ctx) -> MetricsBindings` — declares the engine's
-  `dp_ranks` and (optionally) an `on_publisher_ready` closure that
-  receives the constructed `SnapshotPublisher`.
-
-`Worker` calls both once after `start()` succeeds, constructs the
-publishers itself, and hands them back via the engine's `on_ready`
-closures. Engines never instantiate publishers. On shutdown, `Worker`
-drops the handles while NATS is still alive; engines stop their
-producer threads in `cleanup()`.
-
-### `KvEventSource` flavors
-
-Pick based on how the engine's KV event API is shaped:
-
-- `Zmq { endpoint, topic, dp_rank, image_token_id }` — engine already
-  publishes to a ZMQ PUB socket. `Worker` subscribes directly. Set
-  `image_token_id` to the model's image placeholder token to enable exact
-  multimodal KV routing; `None` keeps text-prefix routing for images.
-- `Push { on_ready, dp_rank }` — engine has a programmatic event
-  surface. `Worker` constructs the publisher, then calls
-  `on_ready(publisher)` once during setup. The engine stashes the
-  publisher and drives `publish_stored` / `publish_removed` from its
-  own thread. The engine **must** stop that thread in `cleanup()`.
-
-### `SnapshotPublisher` (mirrors `KvEventSource::Push`)
-
-`setup_metrics(ctx)` returns:
+### Output construction
 
 ```rust
-pub struct MetricsBindings {
-    pub dp_ranks: Vec<u32>,
-    pub on_publisher_ready: Option<OnSnapshotPublisherReady>,
-}
+use dynamo_backend_common::{chunk, LLMEngineOutput, LLMEngineOutputExt, usage};
+
+// A chunk with one token.
+yield Ok(chunk::token(id));
+
+// The last chunk: the finish reason, the last tokens and the usage.
+yield Ok(LLMEngineOutput::length()
+    .with_tokens(vec![final_id])
+    .with_usage(usage(prompt_len, n)));
+
+// The last chunk after a cancel.
+yield Ok(LLMEngineOutput::cancelled()
+    .with_usage(usage(prompt_len, generated)));
+
+// An error that keeps its class.
+yield Err(dynamo_backend_common::error::invalid_argument("bad request"));
 ```
 
-When `dp_ranks` is non-empty, `Worker`:
+`completion_usage` on the last chunk is optional. `usage(prompt, completion)`
+computes `total_tokens`, and saturates on overflow.
 
-1. Constructs `ComponentGauges::new(metrics, &dp_ranks)` — the
-   constructor seeds each rank's child gauges at zero so empty
-   `GaugeVec` families still render in `/metrics` (the prometheus
-   text encoder skips families with no children).
-2. Constructs one `WorkerMetricsPublisher` per rank (NATS endpoint
-   for the router's `kv_used_blocks` load signal).
-3. Wraps both in an `Arc<SnapshotPublisher>` and invokes
-   `on_publisher_ready(publisher)`.
+## What a host does with a connection
 
-The engine stashes the `Arc<SnapshotPublisher>` and calls
-`publisher.publish(dp_rank, ComponentSnapshot { … })` from its natural
-producer thread (engine iteration callback, stat-logger, ZMQ recv,
-etc.) on every tick. `publish` is the hot path: one atomic gauge
-write per field plus one NATS publish. No allocation, no GIL.
+`host/` has the code that the two hosts share. Change a rule there, and not in
+one host.
 
-```rust
-impl SnapshotPublisher {
-    pub fn publish(&self, dp_rank: u32, snap: ComponentSnapshot);
-}
-```
+### Accept checks (`host/accept.rs`)
 
-Single source of truth for both consumers — the `/metrics` scrape
-(gauges) and the KV router (NATS `kv_used_blocks` signal) see the
-same `ComponentSnapshot`.
+| Case | What the host does |
+|---|---|
+| The plugin does not list the host kind | `accept_plugin` refuses the plugin: `the plugin does not support the {host} host`. No `connect` |
+| `connect` gives an invalid-argument error | A configuration error: `is_configuration_error` |
+| A description has no served name, or no shape | `accept` rejects the connection |
+| A frames or a JSON entry has a role that is not aggregated | `accept` rejects the connection |
+| An entry has KV event sources and no KV block size | `accept` rejects the connection |
+| A tokens entry has a model input that is not tokens | `accept` rejects the connection |
+| Two entries have the same endpoint name | `accept` rejects the connection |
+| No entry is on | `accept` rejects the connection: `the connection has no entry that the host serves: {reasons}` |
 
-`ComponentSnapshot.kv_cache_hit_rate` is tri-state: `None` means "no
-data yet" or "no prefix cache" — the gauge child is not written, so
-`/metrics` omits it. `0.0` is a legitimate zero-hit measurement and
-DOES write.
+After a rejection the host logs the reason and calls `close`. No entry of a
+rejected connection is registered. `Accepted` has the entry that the host
+serves (`served`) and each entry that is off (`off`).
 
-### PyO3 bridge
+### Time limits (`host/limits.rs`)
 
-`lib/bindings/python/rust/backend.rs` implements `setup_metrics` for
-Python engines. It calls Python's `component_metrics_dp_ranks()` to
-get the rank list, then — if non-empty — builds an
-`on_publisher_ready` closure that calls Python's
-`attach_snapshot_publisher(publisher)` under the GIL. Python engines
-expose two methods, mirroring `KvEventSource::Push` shape:
+| Limit | Value | Constant |
+|---|---|---|
+| One `connect` | 30 s | `CONNECT_LIMIT`, which is `connection::DEFAULT_CONNECT_TIMEOUT` |
+| The timer of the host for one `connect` | The limit of the target and 1 s | `CONNECT_TIMER_MARGIN` |
+| The first wait before the next `connect` | 1 s | `FIRST_WAIT` |
+| The longest wait before the next `connect` | 30 s | `LONGEST_WAIT` |
+| The wait after a rejected connection or a configuration error | 30 s | `REJECTED_WAIT` |
+| `close` | 10 s | `CLOSE_LIMIT` |
+| One run of the abort of a call | 5 s | `ABORT_TIMEOUT` in `adapter.rs` |
 
-- `component_metrics_dp_ranks() -> list[int]`
-- `attach_snapshot_publisher(publisher: SnapshotPublisher) -> None`
+`Backoff` gives the waits 1 s, 2 s, 4 s, 8 s, 16 s, 30 s, 30 s. `reset()` sets
+the next wait to 1 s.
 
-Per-rank engine gauges always emit (seeded at construction) when
-`dp_ranks` is non-empty — operators see baseline gauge lines even
-before the first push.
+`host::hosted::connect_with_limit` calls `connect` under the timer of the
+host. A plugin that keeps the limit returns its own error before the timer
+ends. At the timer the host drops the `connect` and gives an error with the
+class connection timeout: `connect to '{url}' did not end in {limit}; the host
+stopped it`.
 
-### Conformance
+### The connection as a host holds it (`host/hosted.rs`)
 
-The kit asserts `kv_event_sources()` and `component_metrics_dp_ranks()`
-are idempotent across calls (rank sets stable for the engine's
-lifetime) and that `on_publisher_ready` runs at most once per
-`setup_metrics` invocation. See `lib/backends/common/src/testing.rs`.
+`HostedConnection` holds the connection and its calls token. A clone is the
+same connection.
 
-## Logging
+- `close()` fires the calls token, then calls `close` of the plugin under
+  `CLOSE_LIMIT`. `close` of the plugin runs one time for the connection. A
+  later call waits for the first one and gives its outcome
+  (`CloseOutcome::Closed` or `CloseOutcome::NotEnded`).
+- The call wrapper ends each open call when the calls token fires.
 
-Keep logging standardized across all Rust engines. When adding or
-changing a log message in one engine, check whether the same lifecycle
-event is logged in the others and update them to match.
+### The call wrapper (`adapter.rs`)
 
-Level standards:
-- `tracing::info!` for lifecycle milestones (engine started, serving
-  begun, cleanup complete). `Worker` already emits "Serving {model} on
-  …" and "Engine cleanup complete" — engine code adds its own only
-  when those don't already cover the event.
-- `tracing::debug!` for per-request events (request abort, cancellation).
-- `tracing::warn!` for recoverable problems.
-- `tracing::error!` only for unrecoverable failures.
+`EngineAdapter` wraps the serving object of a tokens entry as an
+`AsyncEngine`. The two hosts use it. For each call it does this, in order:
 
-## Tracing / OpenTelemetry
+1. It checks a request with the release mark on the whole request. The entry
+   must have the role encode and the release rule
+   `ReleaseRule::EncoderResult`. If not, the error is `unsupported or
+   malformed encoder result release`, with the class invalid argument.
+2. It opens the span `engine.generate`.
+3. It makes the `CallContext`, with the metadata of the request and the probe
+   mark, and keeps a copy of the abort slot.
+4. It splits the request (`TokenHead::split`) and calls `Serving::call` with
+   one item in. An error of `call` goes to the caller as it is.
+5. It starts the abort monitor. After a cancel (`stopped` or `killed` of the
+   context) the monitor runs the abort slot, under `ABORT_TIMEOUT`. For a
+   decode call it waits for the first chunk with tokens, so that the KV
+   transfer of the prefill peer does not stay open. It runs no abort when the
+   stream is dropped with no cancel.
+6. In a debug build it wraps the stream in the validator (`validate.rs`). The
+   validator panics when an item follows the last item, and when the last
+   chunk of an encode call has no object `encoder_result`.
+7. For each item it polls the stream of the plugin first, then the calls
+   token. When the calls token fires and the client still waits, the call
+   ends with the engine-shutdown error `worker shut down before the request
+   finished`. A cancelled last item that the plugin gives because the
+   connection ended becomes that error too. A client that stopped the call
+   gets the end that the plugin gives.
+8. At the first chunk with tokens it notifies the first token, records
+   `ttft_ms`, and puts `worker_trace_link` on the chunk.
 
-Rust engines use the `tracing` crate directly for static-name spans —
-spans opened inside `generate()` nest under the framework's `handle_payload`
-parent automatically (set up by the runtime at
-`lib/runtime/src/pipeline/network/ingress/push_endpoint.rs`). When
-trace export is on (`OTEL_TRACES_EXPORTER=otlp`, or `OTEL_EXPORT_ENABLED=1` when that
-is unset; see `lib/runtime/src/logging.rs`), these spans export
-as OTLP via the `tracing-opentelemetry` layer; otherwise they remain local.
+`JsonProbeAdapter` gives the canary of the operator a JSON surface on the same
+call wrapper.
 
-For **dynamic** span names — names computed at runtime, which `tracing::info_span!`
-can't handle — use `dynamo_backend_common::telemetry::start_span(name)`. It
-goes through OTel directly while still inheriting the bridged parent context;
-the returned `SpanGuard` closes on drop. Both paths land in the same trace
-tree.
+### The capability report (`host/report.rs`)
 
-Two patterns worth knowing:
+The host makes one `CapabilityReport` for each entry each time it registers a
+connection, also for an entry that is off. `log()` writes one event with the
+message `capability report`. The fields of the event are `engine`,
+`instance_id`, `host`, `endpoint`, `model`, `payload`, `role`, `shapes`,
+`entry`, `functions`, `operations` and `warnings`.
 
-- Prefer `.instrument(span)` on futures / streams over
-  `let _g = span.entered();`. The `Entered` guard pins the span to the
-  current thread; holding it across an `.await` either fails to compile
-  or — under `tokio`'s single-threaded scheduler — leaves the span entered
-  on whatever task polls you next.
-- `tokio::spawn(fut.in_current_span())` — bare `tokio::spawn` does NOT inherit
-  the current span, so logs and events from the spawned task lose the
-  trace_id.
+`functions` is a JSON object with 16 rows, in the order of the table
+"Functions for each host" of the design. Each value is `on`, `on: <note>` or
+`off: <reason>`.
 
-For outbound calls that need to carry trace context (HTTP / TCP / custom
-transports), use `dynamo_runtime::logging::inject_trace_headers_into_map(...)`
-or `get_distributed_tracing_context()`. NATS egress is auto-injected by the
-runtime; engines do nothing.
+| Row | The sidecar host | The direct host |
+|---|---|---|
+| `tokens_payload` | `on` | `on` |
+| `frames_payload` | `off: not built on this branch` | The same |
+| `json_payload` | `off: not built on this branch` | The same |
+| `connect_again` | `on: by a restart of the process` | `on: in the process` |
+| `hold` | `on`, or `off: the entry has no readiness signal` | The same |
+| `kv_events_zmq` | `on`, or `off: the entry has no KV event sources`, `off: the entry has no ZMQ KV event source`, `off: KV routing is off` | The same |
+| `kv_events_pushed` | `on`, or `off: the entry has no pushed KV event source`, `off: KV routing is off` | `off: the entry has no pushed KV event source`, or `off: KV routing is off`. An entry that is off with a pushed source and KV routing on: `off: KV events that the plugin pushes are not built on the direct host on this branch` |
+| `load` | `off: the entry has no load source; the host counts the calls in flight` | The same |
+| `canary` | `on: the payload of the operator`, or `off: the entry has no canary` | `off: the entry has no canary` |
+| `controls` | `off: the entry has no controls` | The same |
+| `lora_cards` | `off: the entry has no LoRA list` | The same |
+| `lora_load_stock_vllm` | `off: not built on this branch` | The same |
+| `admission_gate` | `on` | `off: the direct host has no admission gate` |
+| `no_entries` | `off: not built on this branch` | `off: the direct host rejects a connection with no entries` |
+| `drain` | `on: the grace period`, or `on: the grace period, and the drain of a prefill worker` | `on: the drain window of the HTTP service` |
+| `shared_state` | `on: for token requests` | `off: each frontend has its own` |
 
-## Testing
+The rows `load`, `canary`, `controls` and `lora_cards` have a different value
+when the entry has the part: see [Not built on this branch](#not-built-on-this-branch).
 
-Enable the `testing` cargo feature to pull in the conformance kit:
+### The sidecar host
+
+The runner is `dynamo_sidecar_common::run` (`lib/sidecar/common/src/run.rs`).
+One process hosts one engine through one connection.
+
+1. The runner sets `target.host` to `HostKind::Sidecar`. It refuses a plugin
+   that does not list the sidecar host, and calls `validate`. An error ends
+   the process with no runtime connection.
+2. The runtime starts, with the system status server. Its probes answer while
+   the runner waits for the engine. The target gets the instance id (the
+   connection id of the runtime) and the runtime handle.
+3. The connect loop. One `connect` has the limit `min(30 s, the time left)` of
+   the startup deadline. After an error the runner waits (`Backoff`), never
+   past the deadline, and calls `connect` again. A configuration error ends
+   the loop at once. At the deadline the runner returns the last error. A
+   process signal cancels `connect` and the wait, and the result is `Ok`.
+4. The accept checks. The runner closes a connection that it rejects and
+   returns the reason.
+5. The capability report: one log event for each entry.
+6. `Worker::new(entry, connection)` takes the entry that is on.
+   `run_with_drt` serves it.
+
+What `Worker` does to serve the entry:
+
+- It checks the model input and `route_to_encoder` against the role.
+- It makes the lifecycle gauges and, when KV routing is on, the KV publishers.
+- It builds the model card from the `Description` (`build_local_model`), makes
+  the admission gate, and attaches the model to the endpoint.
+- It serves the endpoint with the call wrapper behind the admission gate.
+- It registers the canary of the operator if `WorkerConfig::health_check_payload`
+  or `DYN_HEALTH_CHECK_PAYLOAD` has a JSON object. The payload gets the marker
+  `_HEALTH_CHECK` (`HEALTH_CHECK_KEY`).
+- It serves the route `update/model_taints` of the runtime system, and the RL
+  endpoint when `enable_rl` is set.
+
+Hold: `Worker` follows the readiness signal of the entry. While the value is
+false the endpoint is out of discovery, the model card stays and the open
+calls continue. An entry that is not ready at the start is withdrawn before
+the worker reports ready. A discovery call that fails runs again after 1 s.
+
+The stop sequence, after `SIGTERM` or `SIGINT`:
+
+1. Withdraw the endpoint from discovery.
+2. The grace period: `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS`, 5 s by default.
+3. A prefill worker waits its drain budget: `DYN_PREFILL_DRAIN_TIMEOUT_S`,
+   30 s by default, and at most the graceful shutdown timeout less 5 s.
+4. `close` of the connection. The calls token fires first: a call that is
+   open ends with an engine-shutdown error.
+5. The result is `Ok`.
+
+The loss sequence, after `lost` resolves:
+
+1. Withdraw the endpoint from discovery.
+2. Fire the calls token: the open calls end at once.
+3. The grace period.
+4. `close` of the connection.
+5. The result is the error of the loss. The process exits with the code 1,
+   and its supervisor starts it again.
+
+A loss that arrives after the stop started does not change the stop sequence.
+`close` runs one time on each path. If a sequence is longer than
+`DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT` and the grace period, the process calls
+`std::process::exit(911)`. On Linux its supervisor sees the exit status 143
+(911 modulo 256).
+
+### The direct host
+
+`direct::serve_direct_engines(drt, specs, plugin, engine, parameters, options)`
+starts one loop for each listed engine and returns. It fails, with no
+`connect`, on:
+
+- discovery that is not process-local;
+- an empty list of engines, or an engine that is listed two times;
+- a plugin that does not list the direct host, or that refuses the parameters;
+- a runtime that has a direct dispatch.
+
+The loop for one engine:
+
+| Step | What the host does |
+|---|---|
+| Connect | `connect` of the plugin, with a limit of 30 s. A shutdown cancels it |
+| Check | The accept checks. A connection that the host rejects is closed |
+| Register | The call wrapper of the entry in `DirectDispatch`, then its endpoint record and its model card in discovery, then one capability report for each entry |
+| Serve | The host follows the readiness of the entry and the loss of the connection |
+| Hold | While the entry is not ready, its endpoint record is out of discovery. The model card and the dispatch entry stay, so the open calls continue. A discovery call that fails runs again after 1 s |
+| Loss | The records and the dispatch entry go. The open calls end with an engine-shutdown error. `close` runs one time |
+| Wait | `Backoff`, and 1 s again after a connection registers. 30 s after a configuration error or a rejected connection. Then the host connects again |
+| Host stop | The entry serves for the drain window of the HTTP service (`DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`). Then the host does the steps of a loss, and no `connect` |
+
+- The target of each `connect` has the address as the operator listed it, the
+  default worker settings with the namespace of the frontend, the instance id
+  `instance_id_for_url(url)` (a hash of the address), and no runtime handle.
+- `DirectEngineOptions::apply` sets the namespace of the entry to the
+  namespace of the frontend. It sets the model path of the frontend when the
+  path that the plugin gave does not exist on the host of the frontend.
+- The endpoint record is a `TransportType::Direct` worker. `DirectDispatch` is
+  the direct dispatch of the runtime: a router hands each request for those
+  workers to it, and it calls the call wrapper of the entry in the process.
+- `DirectDispatch` takes calls with one request in. `generate_bidirectional`
+  gives an invalid-argument error.
+- KV events: when KV routing is on, the host writes the ZMQ publishers of the
+  entry into the runtime data of its model card, and the router of the
+  frontend subscribes to them. A loopback address of a publisher becomes the
+  host of the engine address when that host is not this host.
+
+## Roles
+
+`DisaggregationMode` (`disagg.rs`) is the role of an entry:
+`description.worker.disaggregation_mode`. `CommonArgs` (`args.rs`) has the
+flag `--disaggregation-mode` (environment variable `DYN_DISAGGREGATION_MODE`).
+
+What a host registers for the role (`resolve_model_type`,
+`resolve_worker_type_and_needs` in `worker.rs`):
+
+| Role | Model type | Worker type | Needs |
+|---|---|---|---|
+| `Aggregated` | The parsed `endpoint_types` | `Aggregated` | None, or `Encode` with `route_to_encoder` |
+| `Prefill` | `ModelType::Prefill`, whatever `endpoint_types` says | `Prefill` | `Decode`, and `Encode` with `route_to_encoder` |
+| `Decode` | The parsed `endpoint_types` | `Decode` | `Prefill` |
+| `Encode` | `ModelType::empty()` | `Encode` | `Prefill` and `Decode`, or `Aggregated` |
+
+- `route_to_encoder` on a decode or an encode entry is an invalid argument.
+- An encode entry has no local KV indexer
+  (`WorkerConfig::effective_enable_local_indexer`).
+- A prefill entry with `TokenDescription::bootstrap_host` and `bootstrap_port`
+  publishes them as the disaggregated endpoint of the model card.
+- The direct host registers an entry under
+  `role.registration_component(worker.component)`: an aggregated entry keeps
+  its component, and each other role has a fixed one (`prefill`, `backend`,
+  `encode`). The sidecar `Worker` registers under
+  `description.worker.component` as it is. A plugin that sets the role also
+  sets the component, as the SGLang plugin does
+  (`lib/backends/sglang/src/engine.rs`).
+
+`PrefillResult` and `BootstrapInfo` are re-exported from the crate root, so a
+plugin crate needs no dependency on `dynamo-frontend-protocols` to read them.
+
+## Design constraints
+
+- **No duplicate logic in plugins.** Before you write logic in a plugin, check
+  if a different plugin or a host has it. If it does, move it into `host/`,
+  the call wrapper, or a shared module of this crate.
+- **One serving trait.** `Serving<P>` is the one serving trait. The payload
+  sets the types of a call. It does not set how many items a stream has.
+- **Object-safe traits.** `Arc<dyn EnginePlugin>`, `Box<dyn EngineConnection>`
+  and `Arc<dyn Serving<Tokens>>` must work. Each method takes `&self`. A
+  constructor is in the plugin crate, not on a trait.
+- **Hosts are not generic.** `Worker`, `EngineAdapter`, the runner and the
+  direct host hold trait objects.
+- **The host owns the loop.** No plugin code connects again, waits between two
+  `connect` calls, or registers a model.
+- **Reuse `DynamoError`.** A method of the interface returns `DynamoError`. No
+  custom error type is on a path that reaches a request.
+
+## Test support (`testing.rs`)
+
+The module is behind the cargo feature `testing`:
 
 ```toml
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 ```
 
-```rust
-use dynamo_backend_common::testing;
+### The conformance suite
 
+```rust
 #[tokio::test]
-async fn my_engine_satisfies_contract() {
-    testing::run_conformance(MyEngine::new_for_test)
+async fn my_plugin_satisfies_the_contract() {
+    let target = EngineTarget::new(engine_url, HostKind::Sidecar, WorkerConfig::default());
+    run_plugin_conformance(&MyPlugin::default(), &target, ConformanceMode::Token)
         .await
         .expect("conformance");
 }
 ```
 
-`run_conformance` takes a factory rather than a built engine — it
-constructs one engine for the main lifecycle test and a second
-pristine engine for the "cleanup before start" check.
+`run_plugin_conformance(plugin, target, mode)` plays the host. It uses
+`accept_plugin`, `connect_with_limit` and `accept` of `host/`. It checks, in
+this order:
 
-Encode-role engines call `run_encode_conformance`. It sends a multimodal
-request and checks the narrower handoff response contract: one terminal `Stop`
-chunk, no generated tokens, and an object-shaped `encoder_result`. Terminal
-usage remains optional; when provided, it must report zero completion tokens
-consistently. Encode engines must also satisfy the common KV source, metrics,
-concurrency, cancellation, and cleanup lifecycle guarantees.
+1. `validate` takes the parameters of the target, and `connect` gives a
+   connection that a host accepts, with one tokens entry whose model id is not
+   empty and whose KV event sources have different data-parallel ranks.
+2. One call gives a well-formed stream. For `ConformanceMode::Token` it is not
+   empty, it has no error, exactly one last chunk is its last item, and the
+   usage of the last chunk, if it has one, counts the tokens of the stream.
+   For `ConformanceMode::Encode` it is one `Stop` chunk with an encoder result
+   and no tokens. Each request of the encode mode has one image, under the key
+   `image_url`.
+3. Eight calls at the same time all end.
+4. A call that is cancelled ends in 2 s with a `Cancelled` last chunk. The
+   suite runs the abort of the call, as a host does.
+5. `lost` did not resolve.
+6. `close` ends in its time limit, two times.
+7. A second `connect` gives the same data-parallel ranks, and `close` ends two
+   times on that connection, which served no call.
 
-The kit asserts:
+A failure is a `ConformanceFailure`. Its variants name the check, for example
+`ParametersRefused`, `ConnectFailed`, `ConnectionRejected`, `EmptyModel`,
+`ChunkAfterTerminal`, `CancellationNotObserved`, `CancellationIgnored`,
+`LostWhileServing`, `KvEventRanksChanged` and `CloseNotEnded`.
 
-- `start()` returns a non-empty `EngineConfig.model`.
-- A single `generate()` yields a well-formed stream ending in a
-  terminal chunk (`finish_reason` set; `completion_usage` is optional).
-- 8 interleaved `generate()` calls all complete successfully
-  (catches shared-state bugs under concurrent polling).
-- After `stop_generating()` fires mid-stream, the stream terminates
-  within a 2s deadline (else `CancellationNotObserved`). If the last
-  chunk yielded is not a `FinishReason::Cancelled` terminal — any
-  other terminal reason, or no terminal at all — the check raises
-  `ConformanceFailure::CancellationIgnored`.
-- `cleanup()` succeeds and is idempotent (two calls in a row both Ok).
-- `cleanup()` is safe on a never-started engine — mirrors `Worker`'s
-  post-start-failure path. Failures here surface as
-  `CleanupWithoutStartFailed`.
+### More test support
 
-For raw media engines, `testing::run_raw_conformance(factory)` is the
-`RawEngine` analog. Raw responses are opaque JSON (no `finish_reason`,
-no token bookkeeping, no `kv_event_sources`), so it pins the
-modality-neutral contract only: `start()` returns a non-empty model and
-leaves `EngineConfig.llm` `None`; `generate()` yields a non-empty all-`Ok`
-stream; 8 interleaved calls complete; cancellation terminates the stream
-within the deadline; and `cleanup()` is idempotent + safe before start.
+| Name | What it does |
+|---|---|
+| `token_call(serving, request, context)` | One token call on a serving object, with no host: it splits the request, copies the probe mark into the context and keeps the abort slot. It gives a `TokenCall` (`stream`, `abort()`) |
+| `token_call_with_context(serving, request, ctx)` | The same, with a `CallContext` that the test made |
+| `tokens_serving(&entry)` | The serving object of a tokens entry. It panics for a different payload |
+| `mock_context()` | A context for one call that is not cancelled |
+| `FakePlugin` | A plugin whose engine is a script: it can fail or hang `connect`, lose the connection, hang `close`, script the stream of a call, refuse, stall or hold calls, and ignore a cancel. It counts the connects, the closes and the aborts |
+| `FakeEntry` | An entry of the fake plugin: `tokens()`, `frames()`, `json()`, `describe(..)`, `with_readiness(..)`, `with_zmq_kv_events(..)`, `with_pushed_kv_events(..)` |
+| `fake_plugin_by_address` | One plugin made of one fake plugin for each address: `connect` goes to the fake plugin of the first address of the target |
 
-Also available: `testing::mock_context()` and
-`testing::cancelling_context(after)` for hand-written tests.
+The feature `testing` also turns on test-only handles:
+`FirstTokenSource::from_publisher`, `DirectDispatch::stopped`,
+`direct::serve_direct_engines_with_shutdown_drain` and
+`KvStateAgentStatusCell::snapshot`.
 
-## Key Files
+### Where the tests are
+
+| Tests | What they cover |
+|---|---|
+| `tests/connection_toy_plugin.rs` | A whole plugin that uses only public names, and tests that play the host |
+| `src/host/*.rs` | The time limits, the accept checks, `HostedConnection`, the capability report |
+| `src/adapter.rs` | The call wrapper: cancel and abort, the calls token, the span |
+| `src/worker.rs` | The sidecar host for one entry: the model card, the stop and loss sequences, the hold |
+| `src/direct.rs`, `lib/frontend/llm/tests/direct_engines.rs` | The direct host, with the fake plugin |
+| `src/testing.rs` | The conformance suite against the fake plugin |
+| `lib/sidecar/common/src/run.rs` | The runner of the sidecar host |
+| `lib/sidecar/testkit/tests/` | The SGLang plugin and the SGLang sidecar against a fake SGLang server, and the fake-plugin sidecar |
+
+## Logging
+
+Keep the log messages of the plugins and of the hosts consistent. When you add
+or change a message for an event of the life of a connection, check the other
+host and the other plugins.
+
+- `tracing::info!` for an event of the life of the host: `Serving {model} on
+  {namespace}.{component}.{endpoint}`, `capability report`, `Engine connection
+  closed`, `serving engine directly`.
+- `tracing::debug!` for an event of one request: an abort, a cancel.
+- `tracing::warn!` for a problem that the host recovers from: `Engine connect
+  failed; the sidecar connects again after the wait`, `engine is not serving
+  yet`.
+- `tracing::error!` for a failure that the host does not recover from: `Engine
+  lost; shutting down the worker`, `The sidecar host rejects the engine
+  connection`.
+
+## Tracing / OpenTelemetry
+
+The call wrapper opens the span `engine.generate` (target `request_span`) for
+each call. On the sidecar host it is a child of the `handle_payload` span of
+the runtime (`lib/runtime/src/pipeline/network/ingress/`).
+
+The attributes of the span are `model`, `input_tokens`, `disagg_role`,
+`migration_trace_id`, `migration_span_id`, `ttft_ms`, `output_tokens`,
+`finish_reason`, `cancelled`, `error_kind`, `avg_itl_ms`, `itl_p50_ms`,
+`itl_p99_ms` and `itl_max_ms`. The call wrapper records the values of the
+stream out (`ttft_ms`, `output_tokens`, `finish_reason`, `cancelled`, the
+`itl` values, and `error_kind` of an `Err` item) only when an OTLP span
+exporter is installed (`OTEL_TRACES_EXPORTER=otlp`, or `OTEL_EXPORT_ENABLED=1`
+when that is not set; see `lib/runtime/src/logging.rs`).
+
+One case does not depend on the exporter (`StreamSpanFinalizer` in
+`adapter.rs`). A stream out that is dropped before its last item, or that ends
+with no last item, gets `cancelled = true`, `finish_reason = Dropped` and the
+error status `stream dropped before terminal`. `Dropped` is not a
+`FinishReason` of an engine.
+
+A plugin uses `tracing` for a span with a name that is known at compile time.
+A span that the plugin makes while `call` runs is a child of
+`engine.generate`. For a name that is made at run time, use
+`dynamo_backend_common::telemetry::start_span(name)`. It opens an
+OpenTelemetry span under the current `tracing` span, and the `SpanGuard` that
+it returns closes the span on drop.
+
+- Use `.instrument(span)` on a future. Do not hold the guard of
+  `span.entered()` across an `.await`. The host polls the stream out after
+  `call` returns, outside the future that it runs inside `engine.generate`.
+- `tokio::spawn(fut.in_current_span())` keeps the span. A bare `tokio::spawn`
+  does not.
+- For a call out that must carry the trace context, use
+  `dynamo_runtime::logging::inject_trace_headers_into_map(..)` or
+  `get_distributed_tracing_context()`.
+
+## Commands
+
+```bash
+cargo test -p dynamo-backend-common                         # the unit tests, the toy plugin, the doc tests
+cargo test -p dynamo-backend-common --lib host::            # the time limits, the accept checks, the report
+cargo test -p dynamo-backend-common --lib plugins           # the registry
+cargo test -p dynamo-backend-common --test connection_toy_plugin
+cargo test -p dynamo-backend-common --lib --features integration --no-run   # build the integration tests
+cargo test -p dynamo-mocker-backend                         # the mocker example and its conformance test
+cargo test -p dynamo-sidecar-common --lib                   # the runner of the sidecar host
+cargo test -p dynamo-llm --test direct_engines              # the direct host in the frontend crate
+cargo test -p dynamo-sglang-sidecar -p dynamo-sidecar-testkit   # the SGLang plugin and sidecar, fake engine
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p dynamo-backend-common
+```
+
+## Not built on this branch
+
+The hosts of this branch do less than the design
+([`../DESIGN.md`](../DESIGN.md)). The accept checks and the capability report
+say so with these words.
+
+| Part of the interface | What the host does | Words of the host |
+|---|---|---|
+| An entry with the frames payload or the JSON payload | The entry is off. `Worker::new` and the direct host take the tokens payload only | Rows `frames_payload` and `json_payload`: `off: not built on this branch`. The entry: `off: the frames payload is not built on this branch`, `off: the JSON payload is not built on this branch` |
+| A tokens entry that does not declare one item in and many items out | The entry is off | `accept::NO_SHAPE_OF_THE_HOST`: `the entry does not declare one item in and many items out; other shapes are not built on this branch` |
+| An entry that also declares many items in | The call wrapper sends one item in | Warning: `many items in: not built on this branch` |
+| More than one entry that is on | `accept` rejects the connection | `accept::MORE_THAN_ONE_ENTRY`: `more than one entry for each engine is not built on this branch` |
+| A connection with no entries | `accept` rejects the connection | `accept::NO_ENTRIES`: `a connection with no entries is not built on this branch`. Row `no_entries`: `off: not built on this branch` (sidecar host), `off: the direct host rejects a connection with no entries` (direct host) |
+| `Entry::load` | The host does not read it | Row `load`: `off: not built on this branch` when the entry has a load source |
+| `Entry::controls` | The host does not read it, and serves no route for a control | Row `controls`: `off: not built on this branch` when the entry has controls |
+| `Entry::canary` | The host does not send it | Row `canary`: `off: not built on this branch` when the entry has a canary and the canary of the operator does not run |
+| `Entry::loras` | The host does not read it | Row `lora_cards`: `off: not built on this branch` when the entry has a LoRA list. Row `lora_load_stock_vllm`: `off: not built on this branch` |
+| `KvEventSource::Push` on the direct host | `accept` rejects the connection when KV routing is on | `accept::PUSHED_KV_EVENTS_ON_THE_DIRECT_HOST`: `KV events that the plugin pushes are not built on the direct host on this branch` |
+| A hold on the direct host | The host follows the readiness signal | Warning: `a held entry has no wake route on this branch` |
+| A call of a session that is bound to the replica, while the entry is on hold | The design sends this call to the entry on hold. The host takes the endpoint record out of discovery while the entry is on hold, so the router places no call on the entry, also not a call of a bound session | The accept checks and the capability report have no words for it |
+| `Description::routing_policy` | The host does not read it | The accept checks and the capability report have no words for it |
+| The engines file of the direct host | The frontend reads no engines file. It takes one engine type (`--direct-backend`) and one address for each engine (`--engine-url`), and gives the plugin no parameters | The accept checks and the capability report have no words for it |
+
+## Key files
 
 | File | What it does |
 |------|-------------|
-| `engine.rs` | `LLMEngine` trait, `EngineConfig`, `GenerateContext`, `MetricsBindings`, `OnSnapshotPublisherReady`, `ComponentSnapshot`, `chunk::token`, `LLMEngineOutputExt` setters, `usage()` helper. Re-exports `PreprocessedRequest` / `LLMEngineOutput` / `FinishReason` / `PrefillResult` / `BootstrapInfo` / etc. |
-| `metrics.rs` | `EngineMetrics` (capability handle passed to `setup_metrics` — `add_expfmt_callback` for foreign registries + precomputed `auto_labels` for FFI). `LifecycleGauges` (framework-owned `cleanup_time` / `drain_time` / `model_load_time`). `ComponentGauges` (per-rank `total_blocks` / `gpu_cache_usage_percent` / `kv_cache_hit_rate`; seeded at construction). |
-| `snapshot_publisher.rs` | `SnapshotPublisher` — single push surface. `publish(dp_rank, ComponentSnapshot)` fans out inline to `ComponentGauges` and per-rank `WorkerMetricsPublisher`. |
-| `publisher.rs` | `setup_publishers` — constructs `KvEventPublisher`s + `SnapshotPublisher` from engine bindings; owned by `Worker` until shutdown. |
-| `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` and the public `EngineKind` live here. |
-| `direct.rs` | The direct-mode host, for a frontend that dials engines it does not run: `serve_direct_engines`, `DirectEngineFactory` (returns an `EngineBuild`), `DirectEngineSpec`, `DirectEngineOptions`, `DirectDispatch`. Probes each engine until it serves, registers it under its own instance id, dispatches its requests in-process, and withdraws it on `engine_lost`. The only host of `ActionEngine`. |
-| `plugins.rs`, `plugins/host.rs` | The engine plugin API: `EnginePluginRegistry` and the provider, factory and target types a plugin registers; `plugins::host` resolves an engine type and adapts its factory to the direct host. Layout and rules: [`../plugins/AGENTS.md`](../plugins/AGENTS.md). |
-| `experimental.rs`, `experimental/` | Experimental APIs with no compatibility guarantee. `experimental.rs` only declares the submodules, one file per API. `experimental/actions.rs` holds the `ActionEngine` trait and re-exports its frame types. |
-| `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
-| `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
-| `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value, which an engine plugin's parameters also deserialize by the flag's rules), its parser, and `resolve_structural_tag`. |
-| `args.rs` | `CommonArgs`, the worker command-line flags a backend binary flattens; `dynamo-sidecar-common`'s `SidecarArgs` flattens it for gRPC sidecars. |
-| `disagg.rs` | `DisaggregationMode` enum (`Aggregated` / `Prefill` / `Decode` / `Encode`) with `clap::ValueEnum` derive. `registration_component()` is the component a role registers under. |
-| `error.rs` | Re-exports `DynamoError`, `ErrorType`, `BackendError` from `dynamo-runtime`, and the constructors `backend_error`, `invalid_argument`, `engine_shutdown`, `cannot_connect`, `connection_timeout`, `stream_incomplete`. No custom error types. |
-| `transport.rs`, `transport/` | The connection to an engine's native server: `GrpcEndpoint`, `HttpEndpoint`, `GrpcTransportConfig` (an engine plugin's parameters deserialize it too, with durations in whole seconds), `GrpcChannelPool`, `lazy_channel`, `startup_deadline`, gRPC status mapping (`status_to_dynamo`, `stream_status_to_dynamo`, `protocol_error`) and `Struct` <-> JSON (`json_to_struct`, `struct_to_json`). The `tonic-v14` feature adds `transport::v14` and the `_v14` codecs for engines generated against prost 0.14. |
-| `validate.rs` | Debug-build stream validator. Compiled out in release. |
-| `testing.rs` | Conformance test kit. Gated behind the `testing` feature. |
-
-## PyO3 binding
-
-Shipped: `dynamo._core.backend.Worker` is a PyO3 binding that hands a
-`PyLLMEngine` (Python-implemented) into the same `Arc<dyn LLMEngine>`
-slot the Rust path uses. The Python-side
-`dynamo.common.backend.Worker` (`components/src/dynamo/common/backend/worker.py`)
-is a thin wrapper that drives this. The lifecycle state machine,
-signal handling, and graceful-shutdown orchestrator live entirely in
-this crate — Python adds no lifecycle logic.
+| `connection/plugin.rs` | `EnginePlugin`, `EngineTarget`, `HostKind`, `DEFAULT_CONNECT_TIMEOUT` |
+| `connection/connection.rs` | `EngineConnection`, `EntryList` |
+| `connection/entry.rs` | `Entry`, `EntryServing`, `Description`, `TokenDescription`, `Shapes`, `ReleaseRule`, `Canary`, `KvEventSource`, `LoadSource`, `Controls`, `HEALTH_CHECK_KEY` |
+| `connection/payload.rs` | `Tokens`, `Frames`, `Json`, `TokenHead`, `TokenInput` and the frame types |
+| `connection/serving.rs` | `Payload`, `Serving`, `CallContext`, `AbortSlot`, `ItemStream`, `ReplyStream` |
+| `plugins.rs`, `plugins/resolve.rs` | The registry and its errors; the resolution of an engine type for a host. Layout and rules: [`../plugins/AGENTS.md`](../plugins/AGENTS.md) |
+| `host/limits.rs`, `host/accept.rs`, `host/hosted.rs`, `host/report.rs` | The time limits, the accept checks, `HostedConnection`, the capability report |
+| `worker.rs` | `Worker`: registers the model, serves the endpoint, follows the readiness, and runs the stop and loss sequences. `WorkerConfig`, `RuntimeConfig` |
+| `direct.rs` | The direct host |
+| `adapter.rs` | `EngineAdapter`, `JsonProbeAdapter` |
+| `engine.rs` | `chunk::token`, `LLMEngineOutputExt`, `usage()`, and the re-exports of `PreprocessedRequest`, `LLMEngineOutput`, `FinishReason`, `PrefillResult`, `BootstrapInfo` |
+| `metrics.rs` | `EngineMetrics` (the metrics handle of the sidecar host for one entry) and `LifecycleGauges`. Private |
+| `publisher.rs` | `setup_publishers`: makes the `KvEventPublisher`s of the entry. `Worker` owns them until it stops. Private |
+| `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value), its parser, and `resolve_structural_tag` |
+| `args.rs` | `CommonArgs`, the worker flags of a backend binary. `SidecarArgs` of `dynamo-sidecar-common` has it |
+| `disagg.rs` | `DisaggregationMode` (`Aggregated`, `Prefill`, `Decode`, `Encode`) |
+| `error.rs` | The re-exports of `DynamoError`, `ErrorType`, `BackendError`, and the constructors |
+| `transport.rs`, `transport/` | `GrpcEndpoint`, `HttpEndpoint`, `GrpcTransportConfig` (the parameters of a plugin deserialize it too, with durations in whole seconds), `GrpcChannelPool`, `lazy_channel`, `startup_deadline`, the gRPC status mapping, `json_to_struct`, `struct_to_json` |
+| `validate.rs` | The stream validator of debug builds |
+| `testing.rs` | The test support, behind the feature `testing` |

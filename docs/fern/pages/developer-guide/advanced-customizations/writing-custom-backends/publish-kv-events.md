@@ -11,9 +11,12 @@ each cached prefix. This guide covers direct publishing and relaying an engine's
 
 > [!NOTE]
 > This guide covers lower-level Python workers and custom runtime integrations
-> that instantiate `KvEventPublisher` directly. Unified backends should prefer
-> `LLMEngine.kv_event_sources()` and let `Worker` construct publishers; see
-> [KV event publishing for unified backends](writing-unified-backends.md#python-kv-event-publishing-optional).
+> that instantiate `KvEventPublisher` directly. An engine plugin of the
+> connection interface does not make a publisher. It gives its KV event sources
+> on its entry (`Entry::with_kv_events`, with one `KvEventSource::Zmq` or
+> `KvEventSource::Push` for each data-parallel rank), and the host makes the
+> publishers; see
+> [KV event sources](writing-unified-backends.md#kv-event-sources).
 
 ## Overview
 

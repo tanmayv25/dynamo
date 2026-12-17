@@ -2,1527 +2,785 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Writing Unified Backends
-subtitle: Choose Python or Rust for Dynamo's shared backend contract
+subtitle: Write an engine plugin in Rust with the engine connection interface
 ---
 
-Dynamo's unified backend path lets custom engines implement Dynamo's shared
-backend lifecycle contract. The engine owns inference; Dynamo owns
-runtime registration, request serving, cancellation monitoring, signal handling,
-drain, and graceful shutdown.
+An engine plugin connects Dynamo to an inference engine. This guide shows how to
+write one in Rust, with the engine connection interface of
+[`dynamo-backend-common`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common).
 
-Use this path for new token-in-token-out engines unless you need a feature that
-is still outside the unified contract.
+One plugin serves the two hosts of Dynamo with the same code:
 
-## Choose an Implementation Language
+- The sidecar host is a worker process beside the engine. It registers the
+  engine in discovery and serves the request plane.
+- The direct host is the frontend. It connects to each engine itself
+  (`python -m dynamo.frontend --direct`), with no process beside the engine.
 
-| Path | Use when |
-|---|---|
-| Python unified backend | Your engine or serving library is Python-first, or you want the quickest path to integrate a custom engine. |
-| Rust unified backend | You want a native Rust binary, tighter control of runtime dependencies, or no Python worker runtime. |
-| Python workers (lower-level) | You need custom request handling or features not yet covered by the unified backend contract. Use [Python Workers](writing-python-workers.md). |
+The interface is a Rust interface. For a Python worker that owns its endpoint
+and its request handling, see [Writing Python Workers](writing-python-workers.md).
 
-Both unified implementations follow the same shape:
+Where to look:
 
-```text
-parse config -> start engine -> stream generated chunks -> abort/drain -> cleanup
-```
+- This guide: the steps to write a plugin.
+- [`lib/backends/common/README.md`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/README.md):
+  the reference of the crate.
+- [`lib/backends/DESIGN.md`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/DESIGN.md):
+  the rules of the interface.
+- [`tests/connection_toy_plugin.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/tests/connection_toy_plugin.rs):
+  a whole plugin for the tokens payload, and tests that play the host. The
+  examples of the plugin, the connection and the serving object in this guide
+  come from it.
+- [`examples/mocker`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common/examples/mocker):
+  a plugin with its sidecar binary. See [Mocker Backend (Rust)](../../knowledge-base/modular-components/backends/mocker/rust-backend.md).
+- [`lib/backends/sglang/src/plugin.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/sglang/src/plugin.rs):
+  the plugin of the `sglang` engine type, for the two hosts.
 
-The framework handles model registration, endpoint serving, cancellation
-plumbing, and shutdown behavior around that engine contract.
+## What you write
 
-## What the Unified Contract Covers
+The engine is a service. A plugin connects to it. The connection lists entries.
+Each entry serves one model through one call.
 
-The shared contract provides:
+| Unit | What it is | What you implement |
+|---|---|---|
+| `EnginePlugin` | One object for each engine type. It lives as long as the host. | `hosts`, `connect`, and `validate` if the plugin takes parameters |
+| `EngineConnection` | One connection to one engine. | `entries`, `lost`, `close` |
+| `Entry` | One model on one payload: a `Description`, a serving object and optional parts. | Nothing. You fill it in `connect` |
+| `Serving<Tokens>` | The serving object of an entry with the tokens payload. | `call` |
 
-- aggregated token-in-token-out inference
-- disaggregated serving modes for supported engines
-- model registration through Dynamo discovery
-- request cancellation
-- structured backend errors
-- graceful shutdown and drain hooks
+The host owns the loop. A plugin has no code that connects again.
 
-Use the lower-level Python worker path when your integration must own endpoint
-registration, request handling, or the request payload directly.
+1. The host calls `EnginePlugin::connect`. An error says that the engine does
+   not serve yet: the host waits and calls `connect` again.
+2. The host takes the entries one time (`EngineConnection::entries`) and checks
+   them. It makes one model card for the entry that it serves.
+3. The router calls `Serving::call` for each request.
+4. `EngineConnection::lost` resolves. The host withdraws the entry, ends the
+   open calls, calls `EngineConnection::close` and connects again.
 
-After you implement the backend, package it into a runtime image with
-[Runtime Containers](runtime-containers.md). For Kubernetes deployment, place the
-custom backend in a `DynamoGraphDeployment` and follow the
-[Model Deployment](../../../kubernetes/model-deployment/introduction.mdx).
+A token call takes a `PreprocessedRequest` and gives `LLMEngineOutput` chunks.
+These are the types that preprocessing, routing and the frontend use, so a
+plugin has no translation layer.
 
-> [!NOTE]
-> The unified backend API is experimental and may change between releases.
+## Create the crate
 
-<Tabs>
-<Tab title="Python" language="python">
-
-## Python Implementation
-
-This guide covers the unified backend infrastructure in
-[`dynamo.common.backend`](https://github.com/ai-dynamo/dynamo/tree/main/components/src/dynamo/common/backend):
-a shared `LLMEngine` abstract base class (ABC), a runtime-owned `Worker`, and a
-sample implementation. For the Rust version of the same contract, use the Rust
-tab. To own endpoint registration and request handling directly, use
-[Writing Python Workers](writing-python-workers.md).
-
-This guide walks through building a Python backend for an inference
-engine that plugs into Dynamo's distributed runtime via
-`dynamo.common.backend`. A "unified backend" is a Python entry point
-that implements the shared `LLMEngine` ABC and lets the framework own
-runtime lifecycle (signal handling, model registration, graceful
-shutdown, cancellation monitoring) — your code just owns inference.
-
-Your backend lives in its own package and **does not need to be part
-of the dynamo repository**. It depends on `ai-dynamo` from PyPI (or
-the git source) and imports `dynamo.common.backend`. The steps below
-assume you're starting a fresh package in your own repo.
-
-The reference example is the **sample engine** at
-[`sample_engine.py`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/sample_engine.py)
-— a complete, runnable implementation. Read it alongside this guide.
-
-**Where to look for what:**
-
-- This guide — step-by-step walkthrough for someone starting a new
-  backend from scratch.
-- [`LLMEngine` ABC docstrings](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/engine.py)
-  — authoritative method-by-method contract.
-- [Package README](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/README.md)
-  — in-tree reference: `GenerateRequest` / `GenerateChunk` field
-  definitions, cancellation contract, full `DynamoException` table,
-  and file index.
-
-### Python: What you are building
-
-A backend is two things:
-
-1. **An engine class** that subclasses `LLMEngine` — owns the model,
-   accepts preprocessed token requests, streams output chunks.
-2. **A `main.py` entry point** — a three-line shim that hands the
-   engine class to `run()` from `dynamo.common.backend.run`, which
-   drives the lifecycle.
-
-The `dynamo.common.backend` package handles everything else: signal
-handling, distributed runtime setup, model registration with
-discovery, the serving loop, graceful shutdown, cancellation
-monitoring, and error chain wrapping. (The lifecycle state machine
-actually lives in Rust; `dynamo.common.backend.Worker` is a thin
-Python shim over it.)
+A plugin is a library crate of the Dynamo workspace. Each engine has one crate
+for the plugin, and an optional crate for its sidecar binary:
 
 ```text
-from_args  →  start()  →  generate() / abort()  →  drain()  →  cleanup()
-   |            |               |                     |           |
-parse argv,  start engine,  serve requests       pre-cleanup    release
-return       return            (concurrent)       drain          resources
-engine       metadata
+lib/backends/<engine>/    the plugin crate: the plugin and its `register`
+lib/sidecar/<engine>/     the sidecar binary of the engine (optional)
 ```
 
-### Python prerequisites
+`lib/backends/sglang` and `lib/sidecar/sglang` have this layout. The mocker
+example keeps the plugin and the binary in one crate.
 
-- Python 3.11 or newer. `dynamo` uses `typing.Required`, which is 3.11+.
-- NATS and etcd reachable for end-to-end runs. The dynamo repo's
-  `deploy/docker-compose.yml` brings up both in one command if you
-  don't already have them running.
-- `uv` or `pip` for installing dependencies.
-- Familiarity with `async` Python (`asyncio`, async generators) and
-  `argparse`.
-
-### Python Step 1: Create the package
-
-```text
-my-backend/
-├── pyproject.toml
-└── src/
-    └── my_backend/
-        ├── __init__.py
-        ├── engine.py
-        └── main.py
-```
-
-Minimal `pyproject.toml`:
+Add the crate to `members` in the `Cargo.toml` of the workspace. These are the
+dependencies of the mocker example, without the lines that only its scheduler
+needs:
 
 ```toml
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
-
-[project]
-name = "my-backend"
-version = "0.1.0"
-requires-python = ">=3.11"
-dependencies = [
-    # ai-dynamo bundles dynamo.common.backend. Pin to the release whose
-    # LLMEngine contract you tested against — the surface is still beta
-    # and may change between releases.
-    "ai-dynamo>=1.2.0",
-]
-
-[project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.23"]
-
-[project.scripts]
-my-backend = "my_backend.main:main"
-```
-
-For a bleeding-edge dependency on the dynamo source tree, install
-the runtime wheel from a clone:
-
-```bash
-git clone https://github.com/ai-dynamo/dynamo.git
-pip install 'maturin[patchelf]'
-cd dynamo/lib/bindings/python && maturin build --release --out /tmp/wheels
-pip install /tmp/wheels/*.whl       # ai-dynamo-runtime
-pip install /path/to/dynamo         # ai-dynamo (components/ tree)
-```
-
-[Maturin](https://github.com/PyO3/maturin) is the Rust-Python bindings build tool. The `patchelf` extra lets maturin patch native extension library paths during the build.
-
-Building the wheel needs a Rust toolchain plus `clang`, `cmake`,
-`protobuf-compiler`, and `libssl-dev`.
-
-### Python Step 2: Subclass `LLMEngine`
-
-In `src/my_backend/engine.py`, declare a class that subclasses
-`LLMEngine` and owns whatever state your engine needs. Construction
-must be cheap and side-effect-free — heavy work goes in `start()`.
-
-```python
-# src/my_backend/engine.py
-from __future__ import annotations
-
-import argparse
-import asyncio
-from collections.abc import AsyncGenerator
-
-from dynamo._core import Context
-from dynamo.common.backend import (
-    EngineConfig,
-    GenerateChunk,
-    GenerateRequest,
-    LLMEngine,
-    WorkerConfig,
-)
-
-
-class MyBackend(LLMEngine):
-    def __init__(self, model_name: str, max_tokens: int = 16):
-        self.model_name = model_name
-        self.max_tokens = max_tokens
-        # Heavy state (engine handles, schedulers, KV allocators) is
-        # left None here and initialized in start().
-        self._engine = None
-```
-
-`GenerateRequest` and `GenerateChunk` are `TypedDict`s describing the
-shared shape — see Step 4 for the fields.
-
-### Python Step 3: Implement `from_args`
-
-`from_args` is a classmethod factory that parses CLI args and returns
-`(engine, WorkerConfig)`. The engine is constructed but **not
-started**.
-
-```python
-@classmethod
-async def from_args(
-    cls, argv: list[str] | None = None
-) -> tuple[MyBackend, WorkerConfig]:
-    parser = argparse.ArgumentParser(prog="my-backend")
-    parser.add_argument("--model-name", default="my-model")
-    parser.add_argument("--max-tokens", type=int, default=16)
-    # Runtime / discovery flags — every unified backend needs these.
-    parser.add_argument("--namespace", default="dynamo")
-    parser.add_argument("--component", default="backend")
-    parser.add_argument("--endpoint", default="generate")
-    parser.add_argument("--endpoint-types", default="chat,completions")
-    parser.add_argument("--discovery-backend", default="etcd")
-    parser.add_argument("--request-plane", default="tcp")
-    parser.add_argument("--event-plane", default=None)
-    args = parser.parse_args(argv)
-
-    engine = cls(model_name=args.model_name, max_tokens=args.max_tokens)
-    worker_config = WorkerConfig(
-        namespace=args.namespace,
-        component=args.component,
-        endpoint=args.endpoint,
-        model_name=args.model_name,
-        served_model_name=args.model_name,
-        endpoint_types=args.endpoint_types,
-        discovery_backend=args.discovery_backend,
-        request_plane=args.request_plane,
-        event_plane=args.event_plane,
-    )
-    return engine, worker_config
-```
-
-`from_args` is `async` to match the ABC; you can `await` from it if
-your CLI parsing reads config from a file or hits an API. Most
-backends don't need to.
-
-For backends that already have a `DynamoRuntimeConfig`-shaped
-config object (e.g. one derived from an existing engine's own
-config), prefer the
-`WorkerConfig.from_runtime_config(runtime_cfg, model_name=...)`
-helper — it pulls the shared discovery / request-plane / parser
-fields off the config in one line.
-
-### Python Step 4: Implement `LLMEngine` methods
-
-The ABC has three required methods (`start`, `generate`, `cleanup`)
-plus two with default no-op implementations (`abort`, `drain`).
-
-#### Python: `start()`
-
-Start the engine and return `EngineConfig` metadata. After this
-returns, `generate()` MUST be ready for concurrent calls.
-
-```python
-async def start(self, worker_id: int) -> EngineConfig:
-    # ... load weights, build scheduler, warm up CUDA, etc.
-    # Heavy: may take minutes. Emit logger.info checkpoints so
-    # operators see progress (Worker logs around start() but not
-    # inside it).
-    self._engine = await heavy_init(self.model_name)
-
-    return EngineConfig(
-        model=self.model_name,
-        served_model_name=self.model_name,
-        context_length=8192,
-        kv_cache_block_size=16,    # None if no block-structured KV
-        total_kv_blocks=1024,
-        max_num_seqs=64,
-        max_num_batched_tokens=8192,
-    )
-```
-
-`worker_id` is an opaque per-worker identifier — most engines ignore
-it. Backends needing a stable cluster-wide key (e.g. a
-disaggregation machine ID) should derive from it instead of
-hashing host/pid or asking operators for a CLI override.
-
-Every `EngineConfig` field except `model` is optional. `None` means
-"don't advertise"; KV-aware routing falls back to round-robin when KV
-fields are unset.
-
-The frontend accepts log-probability counts (`top_logprobs`, and
-`logprobs` on completions) up to 20 unless the worker publishes its
-engine's limit. An engine that returns more, or fewer, publishes the
-limit through `runtime_data`:
-
-```python
-return EngineConfig(
-    model=self.model_name,
-    runtime_data={"max_logprobs": 32},
-)
-```
-
-#### Python: `generate()`
-
-An async generator that yields `GenerateChunk` dicts for a single
-request. Called concurrently for multiple in-flight requests.
-
-**Contract** (chunk shape is defined by the `GenerateChunk` TypedDict
-— see
-[Request / Response Types](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/README.md#request--response-types)
-in the package README for the field reference):
-
-- Every chunk carries `token_ids` and `index` (use `0` for single
-  choice).
-- The final chunk additionally carries `finish_reason` and
-  `completion_usage`.
-- The framework's cancellation monitor calls `engine.abort(context)`
-  when the client disconnects or cancels; your loop should also poll
-  `context.is_stopped()` between yields and exit cleanly with a
-  `finish_reason="cancelled"` chunk.
-
-```python
-async def generate(
-    self, request: GenerateRequest, context: Context
-) -> AsyncGenerator[GenerateChunk, None]:
-    prompt_tokens = list(request.get("token_ids", []))
-    prompt_len = len(prompt_tokens)
-
-    stop_conditions = request.get("stop_conditions") or {}
-    max_new = stop_conditions.get("max_tokens") or self.max_tokens
-
-    def _usage(completion_tokens: int) -> dict[str, int]:
-        return {
-            "prompt_tokens": prompt_len,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_len + completion_tokens,
-        }
-
-    for i in range(max_new):
-        if context.is_stopped():
-            yield {
-                "token_ids": [],
-                "index": 0,
-                "finish_reason": "cancelled",
-                "completion_usage": _usage(i),
-            }
-            return
-
-        token_id = await self._next_token(prompt_tokens)
-
-        chunk: GenerateChunk = {"token_ids": [token_id], "index": 0}
-        if i == max_new - 1:
-            chunk["finish_reason"] = "length"
-            chunk["completion_usage"] = _usage(max_new)
-        yield chunk
-```
-
-Finish reason normalization (`"abort"` → `"cancelled"`, etc.) is
-handled by the Rust layer — emit whatever your engine uses
-natively.
-
-#### Python: Custom logits processors (optional)
-
-Override `logits_processor_spec()` to expose backend-neutral activation data.
-Resolve and cache the specification during startup, call
-`logits_processors_for_request()` for each request, and construct fresh
-inference-library processor instances from the returned entries. The worker
-does not realize these entries automatically.
-
-Import `LogitsProcessorSpec`, `ForcedTokenSequenceSpec`,
-`PythonProcessorSpec`, and the serialization helpers from
-`dynamo.common.backend.engine`. A generation-only specification runs on
-aggregated and decode workers but not prefill or encode workers.
-`ForcedTokenSequenceSpec` can cross a JSON request boundary;
-`PythonProcessorSpec` contains a live factory and cannot be serialized.
-
-#### Python: Engine management (optional)
-
-Advertise lifecycle operations with `supported_controls()` and implement each
-operation in `engine_control(name, body)`. The worker registers advertised
-names at `POST /engine/control/<name>`.
-
-Use the separate `supported_updates()` and `engine_update(name, body)` methods
-for operations that mutate engine-managed assets. These register at
-`POST /engine/update/<name>`. Both capability sets are empty by default, and
-request and response bodies are JSON objects.
-
-Override `on_endpoint_ready(endpoint)` when a later management operation needs
-the serving endpoint. The worker invokes this hook once after the endpoint
-exists and before discovery registration or request serving.
-
-#### Python: `abort(context)` — optional
-
-Called by the framework only when the client disconnects or the
-request is cancelled. NOT called on silent stream drops. Override to
-release engine-side resources (KV slots, scheduler entries, remote
-schedulers):
-
-```python
-async def abort(self, context: Context) -> None:
-    request_id = context.id()
-    await self._engine.cancel(request_id)
-```
-
-For cleanup that must run on every drop path — including silent
-drops — use a `try/finally` or a context manager inside `generate`,
-not `abort`. The sample engine doesn't override `abort` because it
-has no engine-side state to release; the default is a no-op.
-
-#### Python: `drain()` — optional
-
-Runs once before shutdown, after the discovery unregister +
-grace-period sleep, while NATS/etcd are still alive. Use it for
-backend-side draining that must complete before transport teardown
-(e.g. in-flight NIXL KV transfers on prefill workers). Default is
-no-op.
-
-#### Python: `cleanup()`
-
-Two real requirements, both pinned by the Rust-side conformance kit:
-
-- **Null-safe against partial `start()` failure.** If `start()` raises
-  partway through, fields you allocate incrementally may still be
-  `None`. `cleanup()` must guard each resource (`if self._engine is
-  not None: …`) so the post-failure call doesn't crash on
-  half-initialized state.
-- **Idempotent.** A second call after a successful first must return
-  cleanly without re-entering teardown.
-
-The Rust `Worker` drives both: it calls `cleanup()` after `start()`
-returns Ok on shutdown, and the conformance kit (`run_conformance`)
-additionally calls `cleanup()` on a never-started engine and twice in a
-row, failing your tests with `CleanupWithoutStartFailed` /
-`SecondCleanupFailed` if either invariant breaks. The guarded
-single-shot pattern below covers both:
-
-```python
-async def cleanup(self) -> None:
-    if self._engine is not None:
-        await self._engine.shutdown()
-        self._engine = None
-```
-
-#### Python: Metrics and Prometheus (optional)
-
-Unified backends have two metrics surfaces.
-
-Use `register_prometheus(metrics)` to bridge vendor-prefixed Prometheus
-families into the worker's `/metrics` output. The framework owns the
-`metrics` handle; do not retain it after the method returns.
-
-```python
-from dynamo.common.backend.metrics import register_global_registry
-
-async def register_prometheus(self, metrics):
-    register_global_registry(metrics, engine_prefix="myengine:")
-```
-
-Use `component_metrics_dp_ranks()` plus
-`attach_snapshot_publisher(publisher)` when the engine can push per-rank
-`ComponentSnapshot` values for `dynamo_component_*` gauges and the
-router's `kv_used_blocks` signal:
-
-```python
-from dynamo.common.backend.publisher import ComponentSnapshot
-
-def component_metrics_dp_ranks(self):
-    return [0]
-
-def attach_snapshot_publisher(self, publisher):
-    self._snapshot_publisher = publisher
-
-def _on_stats(self, used_blocks, total_blocks):
-    self._snapshot_publisher.publish(
-        0,
-        ComponentSnapshot(
-            kv_used_blocks=used_blocks,
-            kv_total_blocks=total_blocks,
-            gpu_cache_usage=used_blocks / total_blocks if total_blocks else 0.0,
-            dp_rank=0,
-        ),
-    )
-```
-
-Keep the rank list stable for the engine lifetime. `Worker` invokes
-`attach_snapshot_publisher()` only when the rank list is non-empty and
-`WorkerConfig.enable_kv_routing` is enabled. `register_prometheus()` still
-runs when `enable_kv_routing=False`.
-
-A typical engine pushes per-rank snapshots from its own stats callback
-(a stat logger, scheduler hook, or dedicated poll thread) and bridges
-its vendor-prefixed metric families through `register_prometheus()`.
-
-#### Python: KV event publishing (optional)
-
-Unified backends declare KV event sources; the framework constructs and owns
-the `KvEventPublisher` instances. Do not instantiate `KvEventPublisher`
-directly from a unified `LLMEngine`. Instead, implement
-`kv_event_sources()` and return one source for each data-parallel rank hosted
-by the worker.
-
-Rust backends use the equivalent `LLMEngine::kv_event_sources()` trait method;
-see [Rust Step 4](#rust-step-4-implement-the-llmengine-trait) and the
-[`LLMEngine` trait](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/engine.rs).
-
-Use `ZmqSource` when the engine already emits Dynamo-compatible KV events on a
-ZMQ socket:
-
-```python
-from dynamo.common.backend.publisher import ZmqSource
-
-async def kv_event_sources(self):
-    return [
-        ZmqSource(endpoint="tcp://127.0.0.1:5557", dp_rank=0),
-        ZmqSource(endpoint="tcp://127.0.0.1:5558", dp_rank=1),
-    ]
-```
-
-Use `PushSource` when the engine needs a live publisher object and drives
-`publish_stored()` / `publish_removed()` from its own event thread:
-
-```python
-from dynamo.common.backend.publisher import PushSource
-
-def _on_kv_publisher_ready(self, publisher):
-    self._kv_publisher = publisher
-    self._start_kv_event_thread()
-
-async def kv_event_sources(self):
-    return [PushSource(on_ready=self._on_kv_publisher_ready, dp_rank=0)]
-```
-
-KV event publishers require `EngineConfig.llm.kv_cache_block_size`. If the
-engine declares sources but does not return a block size, `Worker` skips KV
-event publishers because the router cannot map token IDs to cache blocks.
-`WorkerConfig.enable_kv_routing=False` is the operator-level kill switch; when
-it is disabled, the worker does not call `kv_event_sources()`.
-
-Keep rank ownership stable for the engine lifetime. DP-capable engines should
-also advertise the same rank shape in `EngineConfig.llm.data_parallel_size` and
-`data_parallel_start_rank` so router-forced `dp_rank` values line up with the
-published event streams.
-
-`PushSource` engines own cleanup of their event producer. Stop publisher
-threads or tasks in `cleanup()` before returning, and do not publish after
-cleanup begins.
-
-### Python Step 5: Write `main.py`
-
-Three lines.
-
-```python
-# src/my_backend/main.py
-from dynamo.common.backend.run import run
-from .engine import MyBackend
-
-
-def main() -> None:
-    run(MyBackend)
-
-
-if __name__ == "__main__":
-    main()
-```
-
-`run` installs signal handlers, builds the distributed runtime,
-calls `engine.start(worker_id)` with a runtime-allocated identifier,
-registers the model with discovery, serves the endpoint, and runs the
-graceful-shutdown orchestrator on SIGTERM/SIGINT.
-
-Pair this with the `[project.scripts]` entry from Step 1's
-`pyproject.toml` so `my-backend ...` works as a console command.
-
-### Python Step 6: Errors and logging
-
-**Errors**: the framework wraps non-`DynamoException` errors raised
-from `generate()` (or lifecycle methods) as `Unknown`. For typed
-error reporting, raise a `DynamoException` subclass directly from
-[`dynamo.llm.exceptions`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/README.md#error-handling)
-— it propagates unchanged through the Rust bridge:
-
-```python
-from dynamo.llm.exceptions import InvalidArgument
-
-async def generate(self, request, context):
-    if not request.get("token_ids"):
-        raise InvalidArgument("empty prompt")
-    ...
-```
-
-The package README has the full table of exception types and which
-lifecycle phase raises which one. Engine-init failures should raise
-`EngineShutdown` from `start()`. Cleanup shouldn't normally raise —
-log and swallow if a subsystem fails.
-
-**Logging**: keep levels consistent across unified backends so
-operators see the same surface regardless of which engine they're
-running:
-
-- `logger.info` — lifecycle milestones (engine init complete,
-  serving started, engine shutdown).
-- `logger.debug` — per-request events (request abort, cancellation).
-- `logger.warning` — recoverable problems (empty outputs, unexpected
-  finish reasons).
-- `logger.error` — unrecoverable failures only.
-
-The framework also configures `dynamo.runtime.logging` for you; you
-just call `logger = logging.getLogger(__name__)` at the top of your
-module and use it.
-
-### Python Step 7: Test your engine
-
-Install the dev extras (`pytest`, `pytest-asyncio`) declared in Step 1:
-
-```bash
-pip install -e ".[dev]"
-```
-
-The sample engine has a unit-test
-[suite](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/tests/test_engine.py)
-that you can copy as a starting point. The shape of a useful test:
-
-```python
-import pytest
-
-from my_backend import MyBackend
-
-
-class _StubContext:
-    def __init__(self, stopped: bool = False) -> None:
-        self._stopped = stopped
-
-    def is_stopped(self) -> bool:
-        return self._stopped
-
-    def stop(self) -> None:
-        self._stopped = True
-
-
-@pytest.mark.asyncio
-async def test_generate_emits_terminal_chunk():
-    engine = MyBackend(model_name="m", max_tokens=3)
-    await engine.start(worker_id=0)
-    try:
-        chunks = [
-            chunk
-            async for chunk in engine.generate(
-                {"token_ids": [1, 2, 3]}, _StubContext()
-            )
-        ]
-        assert chunks[-1]["finish_reason"] in ("stop", "length")
-        assert chunks[-1]["completion_usage"]["completion_tokens"] == 3
-    finally:
-        await engine.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_generate_observes_cancellation():
-    engine = MyBackend(model_name="m", max_tokens=1000)
-    await engine.start(worker_id=0)
-    try:
-        ctx = _StubContext()
-        collected = []
-        async for chunk in engine.generate({"token_ids": [1]}, ctx):
-            collected.append(chunk)
-            if len(collected) >= 2:
-                ctx.stop()
-        assert collected[-1]["finish_reason"] == "cancelled"
-    finally:
-        await engine.cleanup()
-```
-
-Cover the happy path, cancellation, and any backend-specific edge
-cases (stop tokens, max-tokens cap, empty prompt). Three to five
-focused tests is plenty — the framework already pins the lifecycle
-state machine and cancellation contract with Rust-side tests in
-`lib/backends/common`.
-
-### Python Step 8: Run it locally
-
-Three moving parts need to come up: NATS + etcd (discovery and the
-event/request planes), the Dynamo frontend (HTTP → backend
-discovery), and your backend.
-
-```bash
-pip install -e .
-
-# Ensure NATS + etcd are reachable (NATS_SERVER, ETCD_ENDPOINTS).
-# --model-name must be a valid HuggingFace repo (or local path); the
-# framework fetches the tokenizer + chat template from it on startup.
-# Pick a small public repo for smoke tests.
-my-backend --model-name Qwen/Qwen3-0.6B --namespace dynamo
-
-# In another shell, start the Dynamo frontend:
-python -m dynamo.frontend --http-port 8000
-```
-
-Then send a request:
-
-```bash
-curl http://localhost:8000/v1/chat/completions \
-    -H 'Content-Type: application/json' \
-    -d '{
-          "model": "Qwen/Qwen3-0.6B",
-          "messages": [{"role": "user", "content": "hello"}],
-          "max_tokens": 32
-        }'
-```
-
-A successful response has non-empty `choices[0].message.content`
-and a `finish_reason` of `stop` or `length`.
-`jq -e '.choices[0].finish_reason'` is a good one-liner for a CI
-smoke test.
-
-If your backend looks silent, set `DYN_LOG=info` (or
-`DYN_LOG=debug,dynamo=debug` for finer scoping) before launching —
-the framework configures `tracing` from `DYN_LOG`.
-
-### Python reference: sample engine
-
-[`sample_engine.py`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/sample_engine.py)
-is the canonical minimal reference. Run it as-is:
-
-```bash
-python -m dynamo.common.backend.sample_main --model-name test-model
-```
-
-It generates rotating token IDs with no ML dependencies, so it's a
-useful stand-in for AIPerf / end-to-end pipeline smoke tests. Lift
-these patterns:
-
-- `from_args` parses CLI args and returns `(engine, WorkerConfig)`
-  with no awaits.
-- `start()` returns an `EngineConfig` whose KV fields are
-  illustrative but not load-bearing (no real KV cache).
-- `generate()` polls `context.is_stopped()` between yields and
-  emits a `cancelled` terminal on observation.
-- `cleanup()` is a no-op because the engine holds no resources.
-
-### Python checklist
-
-Before shipping:
-
-- [ ] `LLMEngine` subclassed; `from_args` returns
-      `(engine, WorkerConfig)`.
-- [ ] `start()` returns `EngineConfig` with at least a non-empty
-      `model`.
-- [ ] `generate()` polls `context.is_stopped()` between yields and
-      emits a `"cancelled"` terminal on observation.
-- [ ] Final chunk has `finish_reason` and `completion_usage`.
-- [ ] Typed `DynamoException` subclasses used for error reporting
-      where the category matters.
-- [ ] `cleanup()` releases all engine resources.
-- [ ] Logging levels match the standards in Step 6.
-
-### Python see also
-
-- [`LLMEngine` ABC](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/engine.py)
-  — authoritative contract.
-- [Package README](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/README.md)
-  — lifecycle, error model, and request/response contract.
-- [Sample engine](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/sample_engine.py)
-  — example user guide.
-- Rust tab on this page — the Rust counterpart, same contract,
-  lower-level.
-
-</Tab>
-<Tab title="Rust" language="rust">
-
-## Rust Implementation
-
-This guide covers the unified backend infrastructure in
-[`dynamo-backend-common`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common):
-a shared `LLMEngine` contract, a runtime-owned `Worker`, and a mocker
-implementation.
-
-This guide walks through building a Rust unified backend for an
-inference engine that plugs into Dynamo's distributed runtime. A
-unified backend is a standalone Rust binary that owns its engine and
-serves requests via the shared
-[`LLMEngine`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/engine.rs) contract in
-[`dynamo-backend-common`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common) — no Python
-worker runtime required. For the Python version of the same contract
-use the Python tab on this page.
-
-Your backend lives in its own crate and **does not need to be part of
-the dynamo repository**. It pulls `dynamo-backend-common` in as a normal
-git or path dependency. The steps below assume you're starting a fresh
-crate in your own repo; an optional note in Step 1 covers the in-tree
-variant for contributors landing a backend inside `ai-dynamo/dynamo`.
-
-For a Python engine, use the Python tab on this page. To own endpoint
-registration and request handling directly, use
-[Writing Python Workers](writing-python-workers.md).
-
-The reference example is the **mocker backend** at
-[`lib/backends/common/examples/mocker`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common/examples/mocker)
-— a small, complete, pure-Rust implementation. Read it alongside this
-guide.
-
-**Where to look for what:**
-
-- This guide — step-by-step walkthrough for someone starting a new
-  backend from scratch.
-- [`LLMEngine` trait doc comments](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/engine.rs)
-  — authoritative method-by-method contract.
-- [Crate README](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/README.md) — in-tree
-  reference: architecture, file index, disaggregation contract,
-  error taxonomy, conformance kit.
-- [`backend-common` design notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/CLAUDE.md)
-  — rationale and invariants.
-
-### Rust: What you are building
-
-A backend is two things:
-
-1. **An engine type** that implements the `LLMEngine` trait — owns the
-   model, accepts preprocessed token requests, streams output tokens.
-2. **A `main.rs` entry point** — a three-line shim that hands the
-   engine to `dynamo_backend_common::run`, which drives the lifecycle.
-
-The `dynamo-backend-common` crate handles everything else: signal
-handling, model registration with discovery, the serving loop, graceful
-shutdown, metrics, cancellation plumbing, and the debug-mode contract
-validator.
-
-Engines work directly with `PreprocessedRequest` and `LLMEngineOutput`
-— the same types used by Dynamo's preprocessing, routing, and frontend.
-No Python-shaped translation layer.
-
-```text
-construct  →  start()  →  generate() / abort()  →  drain() →  cleanup()
-   |            |               |                      |          |
-parse args   start engine,  serve requests       pre-cleanup   release
-return       return            (concurrent)       drain        resources
-engine       metadata
-```
-
-### Rust prerequisites
-
-- Rust 1.85 or newer (the dynamo workspace is edition 2024). The
-  toolchain pin in Step 1 locks this in for you; older toolchains will
-  fail with `feature edition2024 is required` deep inside the build.
-- NATS and etcd reachable for end-to-end runs. The dynamo repo's
-  `deploy/docker-compose.yml` brings up both in one command if you
-  don't already have them running.
-- Familiarity with `async` Rust, `tokio`, and `clap`. The trait uses
-  `async_trait`, and the framework expects a `tokio` runtime.
-
-### Rust Step 1: Create the crate
-
-Your backend is a standalone Rust binary crate. It can live in its own
-repository — the dynamo repo is **not** required to be your parent
-workspace. Pick whatever layout you prefer:
-
-```text
-my-backend/
-├── Cargo.toml
-└── src/
-    ├── main.rs
-    └── engine.rs        # (or my_engine.rs — whatever you call it)
-```
-
-`cargo new --bin my-backend` is the fastest starting point; add
-`src/engine.rs` yourself afterwards.
-
-#### Rust: Getting the `dynamo-backend-common` crate
-
-`dynamo-backend-common` lives in the
-[ai-dynamo/dynamo](https://github.com/ai-dynamo/dynamo) repository and
-is not on crates.io. Depend on it via git:
-
-```toml
-[package]
-name = "my-backend"
-version = "0.1.0"
-edition = "2024"
-
-[[bin]]
-name = "my-backend"
-path = "src/main.rs"
-
 [dependencies]
-# Replace <SHA> with the dynamo commit you want to build against.
-# `branch = "main"` works too but moves under you on every rebuild.
-dynamo-backend-common = { git = "https://github.com/ai-dynamo/dynamo.git", rev = "<SHA>" }
+dynamo-backend-common = { workspace = true }
+dynamo-sidecar-common = { workspace = true }
 
-anyhow = "1"
-async-stream = "0.3"
-async-trait = "0.1"
+anyhow = { workspace = true }
+async-stream = { workspace = true }
+async-trait = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
-futures = "0.3"
-# Must match the version pinned by dynamo-runtime — it relies on
-# tokio_unstable runtime metrics that change shape across releases.
-tokio = { version = "=1.48.0", features = ["full"] }
-tracing = "0.1"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
-dynamo-backend-common = { git = "https://github.com/ai-dynamo/dynamo.git", rev = "<SHA>", features = ["testing"] }
+dynamo-backend-common = { workspace = true, features = ["testing"] }
+dynamo-runtime = { workspace = true }
+
+futures = { workspace = true }
 ```
 
-The `testing` feature pulls in the conformance kit used in Step 7.
-
-Pick a SHA with:
-
-```bash
-git ls-remote https://github.com/ai-dynamo/dynamo.git main
-```
-
-> **No release tags yet.** `dynamo-backend-common` landed after the last
-> tagged release (`v1.1.1`), so `tag = "v1.1.1"` won't resolve the
-> crate. Track `main` or pin to a specific SHA until a release tag ships
-> that includes the crate.
-
-#### Rust: Two build-time requirements you cannot skip
-
-These are easy to miss and surface as confusing compile errors deep
-inside `dynamo-runtime`:
-
-1. **`tokio_unstable` cfg flag.** `dynamo-runtime` uses tokio's
-   unstable runtime-metrics API. Create `.cargo/config.toml` in your
-   crate root:
-
-   ```toml
-   [build]
-   rustflags = ["--cfg", "tokio_unstable"]
-   ```
-
-   Without it, you'll see errors like `method blocking_queue_depth not
-   found on RuntimeMetrics` while compiling `dynamo-runtime`.
-
-2. **Rust toolchain pin.** Match dynamo's toolchain so workspace-edition
-   crates compile. Create `rust-toolchain.toml`:
-
-   ```toml
-   [toolchain]
-   channel = "1.96.1"
-   ```
-
-   Older toolchains fail with `feature edition2024 is required`.
-
-> **Tip — local development**: while iterating against an unreleased change in `dynamo-backend-common`, point every Dynamo dependency at the same local clone, the `[dev-dependencies]` entry included: `dynamo-backend-common = { path = "/path/to/dynamo/lib/backends/common" }`. A git dependency beside a local one builds a second copy of `dynamo-backend-common`, and the two copies' types do not match. Switch back to the git deps before publishing your crate.
-
-If you'd rather develop *inside* the dynamo workspace as a new
-sub-crate, drop your crate under `dynamo/lib/` and use
-`dynamo-backend-common = { workspace = true }` instead. The trait
-contract is identical, and the `.cargo/config.toml` plus toolchain
-pin in the dynamo repo cover the two requirements above for you.
-
-### Rust Step 2: Define your engine struct
-
-In `src/engine.rs` (or whatever you named it), declare a struct that
-owns whatever state your engine needs. Anything you allocate inside
-`start()` later must live behind interior mutability so the trait's
-`&self` methods can reach it.
-
-```rust
-use async_trait::async_trait;
-use dynamo_backend_common::engine::GenerateContext;
-use dynamo_backend_common::error::invalid_argument;
-use dynamo_backend_common::{
-    CommonArgs, DynamoError, EngineConfig, FinishReason, LLMEngine, LLMEngineOutput,
-    LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig, chunk, usage,
-};
-use futures::stream::BoxStream;
-use tokio::sync::RwLock;
-
-pub struct MyBackend {
-    model: String,
-    inner: RwLock<Option<Inner>>,   // allocated in start()
-}
-
-// Replace this with whatever your engine owns — handle, scheduler,
-// client, channel sender, etc. Fields go here. Truly stateless
-// engines can skip `Inner` and `inner` entirely.
-struct Inner {}
-```
-
-`async-trait` lets the trait use `async fn` (still required for
-object-safety with `Arc<dyn LLMEngine>`); `async-stream`'s `stream!`
-macro lets the `generate` body yield items from inside an `async` block.
-
-The mocker example uses `OnceCell` for `Inner`; `RwLock<Option<_>>`
-also works — pick whichever fits your shutdown semantics.
-
-### Rust Step 3: Wire up CLI arguments
-
-The shared worker flags (`--namespace`, `--component`, `--endpoint`, etc.)
-are in `dynamo_backend_common::CommonArgs`. Flatten that into your
-engine's `Args` struct and add your engine-specific flags.
-
-```rust
-#[derive(clap::Parser, Debug)]
-#[command(
-    name = env!("CARGO_BIN_NAME"),
-    about = "My Dynamo Rust backend."
-)]
-struct Args {
-    #[command(flatten)]
-    common: CommonArgs,
-
-    /// HF repo or local model directory.
-    #[arg(value_name = "MODEL")]
-    model: String,
-
-    /// Public-facing model name advertised to clients.
-    #[arg(long)]
-    served_model_name: Option<String>,
-
-    // ... engine-specific flags here.
-}
-```
-
-Define an inherent `from_args` constructor that parses the args and
-returns both the engine and a `WorkerConfig`. **`from_args` is not on
-the trait** — it stays inherent so the trait can remain object-safe
-(`Arc<dyn LLMEngine>` must work).
-
-The snippet below calls `invalid_argument` from
-`dynamo_backend_common::error`, which builds a `DynamoError` with
-category `BackendError::InvalidArgument`. Step 6 lists the other
-constructors.
-
-```rust
-impl MyBackend {
-    pub fn from_args(argv: Option<Vec<String>>) -> Result<(Self, WorkerConfig), DynamoError> {
-        let args = match argv {
-            Some(a) => <Args as clap::Parser>::try_parse_from(a),
-            None => <Args as clap::Parser>::try_parse(),
-        }
-        .map_err(|e| invalid_argument(e.to_string()))?;
-
-        let engine = Self {
-            model: args.model.clone(),
-            inner: RwLock::new(None),
-        };
-
-        let config = WorkerConfig {
-            namespace: args.common.namespace,
-            component: args.common.component,
-            endpoint: args.common.endpoint,
-            endpoint_types: args.common.endpoint_types,
-            custom_jinja_template: args.common.custom_jinja_template,
-            // Pass `--disaggregation-mode` from `CommonArgs` through to the
-            // Worker — without this line the worker silently registers as
-            // Aggregated regardless of what the operator passed.
-            disaggregation_mode: args.common.disaggregation_mode,
-            model_name: args.model,
-            served_model_name: args.served_model_name,
-            ..Default::default()
-        };
-
-        Ok((engine, config))
-    }
-}
-```
-
-`WorkerConfig::default()` sets `model_input` to `ModelInput::Tokens`,
-which is the input mode supported by the `LLMEngine` trait. Use
-`RawEngine` and `Worker::new_raw` for engines that accept raw text or
-tensor inputs.
-
-If your engine branches on the disaggregation role inside `generate`
-(prefill vs decode), keep the same `DisaggregationMode` on your engine
-struct so the runtime registration (`WorkerConfig`) and the per-request
-dispatch stay in lockstep.
-
-### Rust Step 4: Implement the `LLMEngine` trait
-
-The trait has three required methods (`start`, `generate`, `cleanup`)
-plus two with default implementations you can override (`abort`, `drain`).
-
-#### Rust: `start()`
-
-Start the engine and return `EngineConfig` metadata. After this
-returns, the engine MUST be ready for concurrent `generate()` calls.
-Use interior mutability for anything you initialize here.
-
-```rust
-async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-    tracing::info!(model = %self.model, "starting my backend");
-
-    // ... start your engine (may take minutes for real backends — emit
-    // tracing::info! checkpoints so operators see progress).
-    let inner = init_engine(&self.model).await?;
-    *self.inner.write().await = Some(inner);
-
-    Ok(EngineConfig {
-        model: self.model.clone(),
-        served_model_name: Some(self.model.clone()),
-        // Token-pipeline metadata goes in the `llm` sub-record (RawEngines
-        // leave it None).
-        llm: Some(LlmRegistration {
-            context_length: Some(8192),
-            kv_cache_block_size: Some(64),     // None if no block-structured KV
-            total_kv_blocks: Some(16384),
-            max_num_seqs: Some(256),
-            max_num_batched_tokens: Some(8192),
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
-}
-```
-
-`worker_id` is an opaque per-worker identifier — most engines ignore
-it with `_worker_id`. Backends needing a stable cluster-wide key
-(e.g. a disaggregation machine ID) should derive from it.
-
-Every `EngineConfig` field except `model` is optional. `None` means
-"don't advertise"; KV-aware routing falls back to round-robin when KV
-fields are unset. Engines wrapping an external runtime can read these
-values from the live engine after it comes up, instead of hard-coding
-them. The `..Default::default()` is load-bearing: `EngineConfig`
-sometimes grows new fields (e.g. `bootstrap_host`/`bootstrap_port`
-for disaggregation) and the default keeps existing engines compiling.
-To publish the engine's log-probability limit (see the Python section
-above), insert `"max_logprobs"` with a non-negative integer into
-`runtime_data`.
-
-#### Rust: `generate()`
-
-Yield a stream of `Result<LLMEngineOutput, DynamoError>` items for a
-single request. Called concurrently for multiple in-flight requests.
-
-`ctx: GenerateContext` is a thin wrapper that `Deref`s to
-`dyn AsyncEngineContext`, so the cancellation methods (`stopped()`,
-`is_stopped()`, `id()`) you'd expect are still there. The wrapper
-additionally exposes `notify_first_token()` for decode-mode requests
-— most engines can ignore it; the framework auto-fires on the first
-non-empty chunk.
-
-**Contract** (the [debug-mode validator](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/validate.rs)
-panics on violations):
-
-- Exactly one **terminal item** must be the last item yielded. A
-  terminal is either an `Ok(chunk)` with `finish_reason` set, or an
-  `Err(DynamoError)`. No items may be yielded after a terminal.
-- Non-terminal chunks use `chunk::token(id)` and leave `finish_reason`
-  unset.
-- The returned stream is `'static`: clone or move any state from
-  `&self` or `request` into the stream body before constructing it.
-
-Terminal chunks come from one of four `LLMEngineOutput` constructors,
-optionally chained with the `LLMEngineOutputExt` setters
-(`.with_tokens(...)`, `.with_usage(...)`):
-
-- `LLMEngineOutput::stop()` — natural completion (e.g. you reached your
-  echo limit, the engine hit a stop string).
-- `LLMEngineOutput::length()` — `max_tokens` cap reached.
-- `LLMEngineOutput::cancelled()` — you observed `ctx.stopped()`.
-- `LLMEngineOutput::error(msg)` — message-only error terminal (loses
-  the typed `BackendError` variant — yield `Err(DynamoError)` instead
-  when the category matters).
-
-Non-terminal chunks use `chunk::token(id)` (single-token convenience).
-
-A streaming-`generate` template:
-
-```rust
-async fn generate(
-    &self,
-    request: PreprocessedRequest,
-    ctx: GenerateContext,
-) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
-    // Destructure once and move fields into the stream — no extra clones
-    // (the stream is 'static and outlives `request`).
-    let PreprocessedRequest { token_ids, stop_conditions, .. } = request;
-    let prompt_tokens = token_ids.len() as u32;
-    let mut output_rx = self.submit_to_engine(token_ids, stop_conditions).await?;
-
-    Ok(Box::pin(async_stream::stream! {
-        let mut completion_tokens = 0_u32;
-        loop {
-            tokio::select! {
-                biased;
-
-                // Cancellation: emit FinishReason::Cancelled terminal.
-                _ = ctx.stopped() => {
-                    yield Ok(LLMEngineOutput::cancelled()
-                        .with_usage(usage(prompt_tokens, completion_tokens)));
-                    break;
-                }
-
-                // Next item from the engine.
-                next = output_rx.recv() => {
-                    let Some(engine_output) = next else {
-                        yield Ok(LLMEngineOutput::error(
-                            "engine stream ended without a terminal".into()
-                        ));
-                        break;
-                    };
-
-                    // Translate your engine's per-step output into LLMEngineOutput.
-                    // For a terminal step set `finish_reason`; otherwise leave it None.
-                    let mut out = LLMEngineOutput {
-                        token_ids: engine_output.tokens,
-                        finish_reason: engine_output.terminal_reason,
-                        ..Default::default()
-                    };
-                    completion_tokens += out.token_ids.len() as u32;
-
-                    if out.finish_reason.is_some() {
-                        out = out.with_usage(usage(prompt_tokens, completion_tokens));
-                        yield Ok(out);
-                        break;
-                    }
-                    yield Ok(out);
-                }
-            }
-        }
-    }))
-}
-```
-
-`biased` is load-bearing for the channel-receiving pattern above:
-
-1. When cancellation and a pending token are both ready, yield the
-   cancellation, not one more token.
-2. During cleanup the stream sees both `ctx.stopped()` and
-   `rx.recv() -> None` simultaneously; `biased` picks the clean
-   cancellation path instead of erroring on a closed channel. The
-   mocker's [stream body](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/examples/mocker/src/engine.rs)
-   spells this out.
-
-If your engine doesn't have a receiver — e.g. you're computing tokens
-inline like a deterministic echo backend — the body collapses to a
-plain loop that polls cancellation between yields:
-
-```rust
-Ok(Box::pin(async_stream::stream! {
-    for (i, token_id) in tokens_to_emit.iter().enumerate() {
-        tokio::select! {
-            biased;
-            _ = ctx.stopped() => {
-                yield Ok(LLMEngineOutput::cancelled()
-                    .with_usage(usage(prompt_tokens, i as u32)));
-                return;
-            }
-            _ = tokio::time::sleep(delay), if !delay.is_zero() => {}
-        }
-        if i == tokens_to_emit.len() - 1 {
-            yield Ok(LLMEngineOutput::stop()
-                .with_tokens(vec![*token_id])
-                .with_usage(usage(prompt_tokens, (i + 1) as u32)));
-        } else {
-            yield Ok(chunk::token(*token_id));
-        }
-    }
-}))
-```
-
-No channel-close race to worry about; `biased` is still cheap and
-recommended for consistency.
-
-**Cancellation rules**:
-
-- The stream **must** poll `ctx.is_stopped()` (or `await ctx.stopped()`)
-  between yields.
-- On cancellation, emit a terminal with `FinishReason::Cancelled` — not
-  `Length` or `Stop`. The conformance kit treats any other terminal
-  after cancellation as ignoring the signal.
-
-**Typed errors vs. string errors**:
-
-```rust
-// Typed (preferred): preserves BackendError variant end-to-end.
-yield Err(invalid_argument("bad request"));
-
-// String: convenient, loses the typed variant.
-yield Ok(LLMEngineOutput::error("something went wrong".into()));
-```
-
-Use typed errors when the failure category matters to the caller. Use
-string errors when it doesn't.
-
-#### Rust: `abort()` and per-request cleanup
-
-`abort` is called by the framework **only** when `ctx.stopped()` or
-`ctx.killed()` fires — i.e. an explicit client/operator cancel. It is
-NOT called when the stream is silently dropped (TCP reset, consumer
-timeout without cancellation).
-
-**For cleanup that must run on any drop path** (releasing a scheduler
-slot, freeing a request handle), use RAII inside the `generate` stream
-body:
-
-```rust
-struct RequestGuard { /* ... */ }
-impl Drop for RequestGuard {
-    fn drop(&mut self) {
-        // Always runs when the stream is dropped, however that happens.
-    }
-}
-
-Ok(Box::pin(async_stream::stream! {
-    let _guard = RequestGuard { /* ... */ };
-    // ... your stream body
-}))
-```
-
-The mocker's `ActiveRequestGuard` is the canonical example.
-
-Use `abort` only for out-of-band notifications (e.g. telling a remote
-scheduler to stop computing for this request).
-
-#### Rust: `drain()` and `cleanup()`
-
-- `drain()` runs once before shutdown, after the discovery
-  unregister + grace-period sleep, while NATS/etcd are still alive.
-  Use it for backend-side draining that must complete before the
-  transport layer goes away (e.g. in-flight NIXL KV transfers on
-  prefill workers). Default is no-op.
-- `cleanup()` is called once on shutdown. Release all engine
-  resources. The framework guarantees `cleanup()` runs exactly once after
-  `start()` is invoked, whether `start()` succeeds or returns an error. It is
-  not called when `start()` was never invoked. Release resources allocated
-  during construction through `Drop` rather than relying on `cleanup()`.
-
-Make `cleanup()` idempotent and tolerant of being called from a
-half-initialized state. An engine that tears down NCCL groups in
-`cleanup()` can hang on a second attempt.
-
-### Rust Step 5: Write `main.rs`
-
-Three lines. That's it.
+Only the sidecar binary needs `dynamo-sidecar-common`, `anyhow` and `clap`. The
+cargo feature `testing` enables the conformance suite. The toy plugin of this
+guide also uses `futures` and `parking_lot`, which are dependencies of the
+workspace too.
+
+A plugin imports the interface from `dynamo_backend_common::connection`, or
+from the crate root, which re-exports each name. The error constructors are in
+`dynamo_backend_common::error`. The registration code imports
+`dynamo_backend_common::plugins`. The toy plugin has these imports:
 
 ```rust
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use dynamo_backend_common::connection::{
+    CallContext, Description, EngineConnection, EnginePlugin, EngineTarget, Entry, EntryList,
+    EntryServing, HostKind, ItemStream, ReplyStream, Serving, Shapes, TokenHead, TokenInput,
+    Tokens,
+};
+use dynamo_backend_common::error::{cannot_connect, engine_shutdown, stream_incomplete};
+use dynamo_backend_common::{DynamoError, LLMEngineOutput, chunk};
+use futures::StreamExt;
+use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
+```
+
+## Implement `EnginePlugin`
+
+The toy engine gives each token ID of the prompt back as one chunk. Its plugin
+has two fields that only the tests of the toy read: `engine_died` plays the
+loss of the engine, and `closed_clients` counts each client that the plugin
+closes.
+
+```rust
+#[derive(Default)]
+pub struct ToyPlugin {
+    pub engine_died: CancellationToken,
+    pub closed_clients: Arc<AtomicUsize>,
+}
+
+/// The client of the toy engine. Its `Drop` closes it.
+struct ToyClient {
+    closed_clients: Arc<AtomicUsize>,
+}
+
+impl Drop for ToyClient {
+    fn drop(&mut self) {
+        self.closed_clients.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl EnginePlugin for ToyPlugin {
+    fn hosts(&self) -> &[HostKind] {
+        &[HostKind::Direct, HostKind::Sidecar]
+    }
+
+    async fn connect(
+        &self,
+        target: &EngineTarget,
+    ) -> Result<Box<dyn EngineConnection>, DynamoError> {
+        if self.engine_died.is_cancelled() {
+            return Err(cannot_connect(format!("no engine at {}", target.url())));
+        }
+        let mut description = Description::new("toy-model", target.worker.clone());
+        description.shapes = Shapes::ONE_IN_MANY_OUT;
+        let entry = Entry::new(description, EntryServing::Tokens(Arc::new(ToyServing)));
+        let client = ToyClient {
+            closed_clients: self.closed_clients.clone(),
+        };
+        Ok(Box::new(ToyConnection {
+            entries: EntryList::new(vec![entry]),
+            engine_died: self.engine_died.clone(),
+            client: Mutex::new(Some(client)),
+        }))
+    }
+}
+```
+
+`hosts` lists the hosts that the plugin supports. A host refuses a plugin that
+does not list its kind when the host starts, and does not call `connect`. List
+`HostKind::Direct` only for an engine that the frontend can reach at an
+address. The mocker example has its engine in the worker process, so it lists
+`HostKind::Sidecar` only.
+
+The host gives `connect` an `EngineTarget`:
+
+| Field | What it has |
+|---|---|
+| `addresses` | The addresses of the engine. `target.url()` is the first one. The plugin parses them. |
+| `parameters` | The settings of the operator for this engine (`EngineParameters`). |
+| `worker` | The worker settings of the host (`WorkerConfig`). The plugin returns them in each `Description`. |
+| `host` | The host that calls: `HostKind::Direct` or `HostKind::Sidecar`. |
+| `instance_id` | The id of this replica. |
+| `connect_timeout` | The time limit of this `connect`. |
+| `runtime` | The runtime of the host. Only the sidecar host sets it. |
+
+Rules of `connect`:
+
+- It returns a whole connection or an error. Nothing half-built crosses the
+  interface.
+- Each call reads the engine again. No fact of an earlier connection stays.
+- An error is normal while the engine starts. The host waits and calls
+  `connect` again: 1 s, then double, to 30 s at most.
+- An error with the class invalid argument is a configuration error. The
+  direct host logs the reason, waits 30 s and calls `connect` again. The
+  sidecar host returns the error and the process exits.
+- It ends at `target.connect_timeout` at the latest: 30 s at most
+  (`DEFAULT_CONNECT_TIMEOUT`). Each wait inside `connect` uses the time that is
+  left. The host stops a `connect` that is 1 s longer than the limit.
+- The host can drop the future of `connect` at an await. The plugin must then
+  release what it started. A task that `connect` starts lives on after the
+  drop: start it after the last await, or give it a guard that stops it on
+  drop.
+- Read `target.host` only for what depends on the process that hosts the
+  engine, for example an address that a peer dials. Read it in one place.
+
+### Parameters and `validate`
+
+`EngineParameters` has the settings of the operator for an engine type.
+`validate` checks them when the host starts, before a `connect`. An error stops
+the start of the host. The default accepts each parameter. A plugin that takes
+no parameters calls `parameters.expect_none()` in `validate`.
+
+The SGLang plugin reads its parameters into a type with
+`#[serde(deny_unknown_fields)]`, so that a key with a wrong name is an error:
+
+```rust
+fn validate(&self, parameters: &EngineParameters) -> Result<(), EngineParametersError> {
+    let parameters = match &self.parameters {
+        Some(parameters) => parameters.clone(),
+        None => parameters.deserialize()?,
+    };
+    Ok(parameters.validate()?)
+}
+```
+
+`connect` reads the same parameters with `target.parameters_as::<T>()`. Its
+error has the class invalid argument, so `connect` can return it as it is.
+`validate` gets the parameters only. Make a check that also reads the worker
+settings of the target, for example the role, in `connect`, with the class
+invalid argument.
+
+The plugin object in the registry (`SglangPlugin::default()`) reads the
+parameters of each target. A sidecar binary can give the settings of its
+command line to the plugin object itself (`SglangPlugin::with_parameters(..)`).
+That plugin does not read the parameters of a target.
+
+## Describe what the engine serves
+
+`connect` makes one `Entry` for the model that the engine serves. An entry has
+two necessary parts: a `Description` and a serving object. The mocker example
+fills its description from its own settings:
+
+```rust
+let mut description = Description::new(self.model_name.clone(), worker);
+description.served_model_name = Some(self.model_name.clone());
+description.shapes = Shapes::ONE_IN_MANY_OUT;
+description.tokens = Some(TokenDescription {
+    context_length: Some(self.context_length),
+    kv_cache_block_size: Some(self.engine_args.block_size as u32),
+    total_kv_blocks: Some(self.engine_args.num_gpu_blocks as u64),
+    max_num_seqs: (self.engine_args.max_num_seqs != usize::MAX)
+        .then_some(self.engine_args.max_num_seqs as u64),
+    max_num_batched_tokens: (self.engine_args.max_num_batched_tokens != usize::MAX)
+        .then_some(self.engine_args.max_num_batched_tokens as u64),
+    max_gpu_lora_count: None,
+    data_parallel_size: None,
+    data_parallel_start_rank: None,
+    enable_eagle: false,
+    // Mocker has no real KV transport, so it never advertises a
+    // bootstrap address.
+    bootstrap_host: None,
+    bootstrap_port: None,
+});
+```
+
+- `Description::new(model, worker)` takes the model id and the worker settings
+  of the target (`target.worker.clone()`). The worker settings give the
+  endpoint name, the endpoint types, the role, the path of the model files, the
+  parsers and the chat template.
+- `shapes` is necessary. `Shapes::ONE_IN_MANY_OUT` is one item in and a stream
+  out: a chat or a completions call. The host rejects a description with no
+  shape.
+- The served name is the first one that is set: the name of the operator
+  (`worker.served_model_name`), the name that the engine reports
+  (`served_model_name`), then `model`. The host rejects an entry with no served
+  name.
+- `tokens` has the facts of a tokens entry. A field that is `None` is not
+  advertised, and the router then uses its defaults.
+- The role of the entry is `worker.disaggregation_mode`: aggregated, prefill,
+  decode or encode. An entry with the role encode sets
+  `release = ReleaseRule::EncoderResult`.
+
+Give the entries to the connection in an `EntryList`. The host takes them one
+time, and `EntryList::take` gives an empty list to a second call.
+
+### Runtime data
+
+`runtime_data` has facts of the engine that go into the runtime data of the
+model card as they are. The SGLang plugin sets a key in this way:
+
+```rust
+description
+    .runtime_data
+    .insert("sglang_generate".into(), true.into());
+```
+
+To publish the log-probability limit of the engine, set the key `max_logprobs`
+(`MAX_LOGPROBS_RUNTIME_KEY` of `dynamo-model-card`) to a non-negative integer.
+The frontend then uses that limit for the model. See
+[Log-probability limits](../../../reference/components/frontend-configuration.mdx#log-probability-limits).
+
+### Optional parts of an entry
+
+Each other part of an entry is optional. An engine gives only what it has. The
+host reads the parts one time, when it registers the connection.
+
+| Part | Builder | What it is |
+|---|---|---|
+| `readiness` | `with_readiness` | True while the engine takes new calls. False is a hold: the router places no new call on the entry, and the open calls continue. |
+| `kv_events` | `with_kv_events` | Where the KV events of the entry come from. See [KV event sources](#kv-event-sources). |
+| `loras` | `with_loras` | The LoRA adapters that the engine has now. |
+| `load` | `with_load` | The load that the engine reports. |
+| `controls` | `with_controls` | The controls and the updates of the engine. |
+| `canary` | `with_canary` | One call that the host sends when the entry has no traffic. |
+
+[Not built on this branch](#not-built-on-this-branch) lists the parts that a
+host of this branch does not use.
+
+A hold says that the engine cannot take new work now, and that what `connect`
+reported is still true. An engine on hold refuses a call that still arrives
+with the error class worker unavailable (`error::worker_unavailable`). If what
+`connect` reported can be stale, resolve `lost` and do not hold.
+
+## KV event sources
+
+An engine gives its KV event sources on the entry: one `KvEventSource` for
+each data-parallel rank. The host makes the publishers. A plugin does not make
+a publisher.
+
+`KvEventSource::Zmq` is for an engine that publishes the events on a ZMQ
+socket. The host subscribes to it. The SGLang plugin makes one source for each
+publisher that the engine reports:
+
+```rust
+let kv_events = kv_event_sources
+    .into_iter()
+    .map(|source| KvEventSource::Zmq {
+        heartbeat_timeout: None,
+        endpoint: source.endpoint,
+        topic: source.topic,
+        dp_rank: source.dp_rank,
+        image_token_id: None,
+        idempotent_stores: true,
+    })
+    .collect();
+```
+
+`KvEventSource::Push` is for an engine whose event API has no socket. When KV
+routing is on, the sidecar host calls `on_ready` one time with its
+`KvEventPublisher`. The plugin keeps the publisher and calls `publish` on it
+for each event of the engine. The mocker example gives one pushed source whose
+`on_ready` does nothing:
+
+```rust
+let entry =
+    Entry::new(description, EntryServing::Tokens(serving.clone())).with_kv_events(vec![
+        KvEventSource::Push {
+            on_ready: Box::new(|_publisher| Ok(())),
+            dp_rank: DP_RANK,
+        },
+    ]);
+```
+
+Rules:
+
+- An entry with a source sets `kv_cache_block_size` in its `TokenDescription`.
+  The host rejects a connection whose entry has a source and no block size.
+- Two sources of one entry have different data-parallel ranks, and a second
+  `connect` gives the same ranks. The conformance suite checks the two rules.
+- Give the sources always. The host uses them only when KV routing is on
+  (`WorkerConfig.enable_kv_routing`).
+- An empty list turns KV-aware routing off for the entry.
+
+[Not built on this branch](#not-built-on-this-branch) says what the direct
+host does with a pushed source.
+
+For the event types and the wire formats, see
+[Publish KV Events](publish-kv-events.md).
+
+## Implement `EngineConnection`
+
+```rust
+struct ToyConnection {
+    entries: EntryList,
+    engine_died: CancellationToken,
+    // Only the connection owns the client. So a connection that the host drops with no
+    // `close` closes the client too.
+    client: Mutex<Option<ToyClient>>,
+}
+
+#[async_trait]
+impl EngineConnection for ToyConnection {
+    fn entries(&self) -> Vec<Entry> {
+        self.entries.take()
+    }
+
+    async fn lost(&self) -> DynamoError {
+        self.engine_died.cancelled().await;
+        engine_shutdown("the toy engine died")
+    }
+
+    async fn close(&self) {
+        // The first call closes the client. A second call finds none.
+        drop(self.client.lock().take());
+    }
+}
+```
+
+- `entries` gives the entries one time. The list is for the life of the
+  connection.
+- `lost` resolves one time: when the connection ends, or when what `connect`
+  reported can be stale, for example when the engine started again. The host
+  follows it while it serves. The default never resolves. The host drops the
+  future when it stops for a different reason, so do not use it to release a
+  resource.
+- `close` closes the client. It does not stop the engine. The host calls it
+  after a loss, when the host stops, and for a connection that it rejects. It
+  has a time limit of 10 s. The host ends each open call before it calls
+  `close`. A second call does nothing.
+- If the host drops a connection with no `close`, the connection must release
+  what it started. Put the release in the `Drop` of the connection type, or of
+  a value that only the connection owns. A value that an entry shares lives as
+  long as the host has the entry or an open call, so its `Drop` is too late.
+
+## Implement `Serving<Tokens>`
+
+The payload sets the four types of a call. For `Tokens` the head is a
+`TokenHead`, one item in is a `TokenInput`, the reply head is `()` and one item
+out is an `LLMEngineOutput`.
+
+```rust
+struct ToyServing;
+
+#[async_trait]
+impl Serving<Tokens> for ToyServing {
+    async fn call(
+        &self,
+        head: TokenHead,
+        mut input: ItemStream<TokenInput>,
+        ctx: CallContext,
+    ) -> Result<((), ReplyStream<LLMEngineOutput>), DynamoError> {
+        let request = head.join_first(&mut input).await?;
+        let aborted = CancellationToken::new();
+        let abort = aborted.clone();
+        ctx.on_abort(move || {
+            let abort = abort.clone();
+            async move { abort.cancel() }
+        });
+        let reply = async_stream::stream! {
+            for &token in request.token_ids.iter() {
+                // Read the cancel between two chunks.
+                if ctx.is_stopped() {
+                    yield Ok(LLMEngineOutput::cancelled());
+                    return;
+                }
+                match token {
+                    HOLD => {
+                        tokio::select! {
+                            _ = aborted.cancelled() => {}
+                            _ = ctx.stopped() => {}
+                        }
+                        yield Ok(LLMEngineOutput::cancelled());
+                        return;
+                    }
+                    FAIL => {
+                        yield Err(stream_incomplete("the toy engine failed"));
+                        return;
+                    }
+                    token => yield Ok(chunk::token(token)),
+                }
+            }
+            yield Ok(LLMEngineOutput::stop());
+        };
+        Ok(((), reply.boxed()))
+    }
+}
+```
+
+`HOLD` and `FAIL` are two token IDs that the toy engine reads as commands: it
+holds the call open until its abort, or it fails the call.
+
+Rules of `call`:
+
+- `head.join_first(&mut input)` takes the first item of the stream in and gives
+  the whole `PreprocessedRequest` of a call with one item in.
+- Calls run at the same time. No reply changes the state of an entry.
+- The last item out is a chunk with a finish reason, or an `Err`. No item
+  follows it. A debug build of the host panics on an item after the last one.
+- A cancel is the context of the call. The stream out reads `ctx.is_stopped()`
+  or `ctx.stopped()` between two items, and ends with
+  `LLMEngineOutput::cancelled()`.
+- If the engine has a call that stops a request, give it to the context with
+  `ctx.on_abort(..)` before `call` returns. The host runs it after a cancel, at
+  most one time for each cancel, with a time limit of 5 s. The host does not
+  run it when the stream out is only dropped: release what the call holds in
+  the `Drop` of the stream.
+- When the connection ends, the host ends each open call with an
+  engine-shutdown error. A plugin does not make that error.
+- The stream out is `'static`: move what it needs into it.
+- `ctx.id()` is the request id. `ctx.is_probe()` is true for a canary call of
+  the host. `ctx.metadata()` has the trace context of the caller.
+
+Helpers for the chunks, from `dynamo_backend_common`:
+
+| Helper | What it gives |
+|---|---|
+| `chunk::token(id)` | A chunk with one token ID and no finish reason. |
+| `LLMEngineOutput::stop()`, `length()`, `cancelled()`, `error(message)` | A last chunk with that finish reason. |
+| `usage(prompt_tokens, completion_tokens)` | A `CompletionUsage` with the total. |
+| `LLMEngineOutputExt::with_tokens`, `with_usage` | The chunk with token IDs, or with a usage. |
+
+The usage of the last chunk is optional. If the chunk has one, its
+`completion_tokens` must be equal to the number of token IDs of the stream.
+
+## Errors
+
+Give each error one class. The constructors are in
+`dynamo_backend_common::error`: `invalid_argument`, `cannot_connect`,
+`connection_timeout`, `engine_shutdown`, `stream_incomplete`,
+`worker_unavailable`, and `backend_error(kind, message)` for a `BackendError`
+kind with no constructor of its own.
+
+| Where | Class | What the host or the router does |
+|---|---|---|
+| `connect` | Invalid argument | A configuration error. See [Implement `EnginePlugin`](#implement-engineplugin). |
+| `connect` | Each other class | The engine does not serve yet. The host waits and calls `connect` again. An error with no class counts as cannot connect. |
+| `call`, before the first item out | Cannot connect, disconnected, connection timeout, response timeout, engine shutdown, stream incomplete, worker unavailable | The engine did not take the call. The router passes over the replica for the inhibition time of the runtime (5 s by default). |
+| `call`, before the first item out | Worker overloaded | This replica is full. The router passes over it for 1 s. |
+| `call` | Invalid argument | The request is wrong. The client gets the error, and the router passes over nothing. |
+| `call`, an `Err` item of the stream out | Each class | The stream ends. No item follows the `Err` item. |
+
+When the migration of the frontend is on (`--migration-limit`, 0 by default), a
+token request that fails with one of these classes goes to a different replica:
+cannot connect, disconnected, connection timeout, response timeout, engine
+shutdown, stream incomplete, worker unavailable, worker overloaded.
+
+## Register the plugin for the direct host
+
+The direct host resolves an engine type by name from the engine plugin
+registry. Add a `register` function to the plugin crate. This is the one of the
+SGLang plugin:
+
+```rust
+/// The engine type SGLang registers as.
+pub const ENGINE_TYPE: &str = "sglang";
+
+pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
+    registry.register(ENGINE_TYPE, Arc::new(SglangPlugin::default()))
+}
+```
+
+Call it from one of these two places:
+
+- `register` in `lib/backends/plugins/builtin/src/lib.rs`
+  (`dynamo-engine-plugins`), for an engine type that Dynamo ships. It lists
+  `sglang`.
+- `register` in `lib/backends/plugins/catalog/src/lib.rs`
+  (`dynamo-engine-catalog`), for a custom image. The crate of the repository is
+  empty. A custom image replaces it.
+
+A name that is registered fails a second registration. The shipped engine types
+register first, so a catalog cannot replace one.
+
+The frontend then serves the engine type:
+
+```bash
+python -m dynamo.frontend --direct --direct-backend <name> --engine-url <url>
+```
+
+- An unknown name fails the start of the frontend, and the error lists the
+  registered engine types. An engine type that does not list
+  `HostKind::Direct` fails the start too.
+- The frontend parses each `--engine-url` as a plaintext gRPC endpoint before
+  the plugin gets it. `target.url()` is its normal form: `http://HOST:PORT`, or
+  `unix:///PATH` for a Unix socket.
+- The direct host gives the plugin empty parameters.
+- For each `--engine-url` the host keeps one connection. After a loss it
+  withdraws the entry, calls `close`, waits and calls `connect` again, in the
+  frontend process.
+
+See [Direct engine mode](../../../reference/components/frontend-configuration.mdx#direct-engine-mode)
+for the options of the frontend.
+
+## Build the sidecar binary
+
+A sidecar binary makes the plugin and a target, and gives them to the runner
+of the sidecar host, `dynamo_sidecar_common::run`. This is the `main.rs` of the
+mocker example:
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+
+use dynamo_backend_common::connection::{EngineTarget, HostKind};
 
 mod engine;
 
+/// The engine type of the example. The capability report names the engine by it.
+const ENGINE_TYPE: &str = "mocker";
+
+/// The time that the engine has to give its first connection. The engine is in this process,
+/// so its `connect` starts the scheduler and waits for nothing.
+const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
+
 fn main() -> anyhow::Result<()> {
-    let (engine, config) = engine::MyBackend::from_args(None)?;
-    dynamo_backend_common::run(Arc::new(engine), config)
+    // Parse here, so that an argument error needs no runtime.
+    let (plugin, config) = engine::MockerPlugin::from_args(None)?;
+    let runtime = config.runtime.clone();
+    // The engine is in this process: the target has no address.
+    let target = EngineTarget::new(String::new(), HostKind::Sidecar, config);
+    dynamo_sidecar_common::run(
+        Arc::new(plugin),
+        ENGINE_TYPE,
+        target,
+        runtime,
+        STARTUP_DEADLINE,
+    )
 }
 ```
 
-`run` installs signal handlers, builds the distributed runtime, calls
-`engine.start()`, registers the model with discovery, serves the
-endpoint, and runs the full graceful-shutdown orchestrator on
-SIGTERM/SIGINT.
+The binary owns its command line. `CommonArgs` of `dynamo-backend-common` has
+the options that each worker has, for example `--namespace`, `--component`,
+`--endpoint`, `--endpoint-types` and `--disaggregation-mode`. Flatten it into
+the `clap` arguments of the binary, and make the `WorkerConfig` of the target
+with `CommonArgs::worker_config()`. A plugin crate that has no binary needs no
+`clap`: its settings come through `EngineParameters`.
 
-### Rust Step 6: Errors and logging
+`run` does these steps:
 
-**Errors**: every error returned from `start`, `generate`, `cleanup`,
-and `from_args` uses `ErrorType::Backend(BackendError::X)`. From the
-frontend's perspective, anything bubbling up through the backend has
-"originated from the backend" — engine code vs. framework code is not
-distinguished. Top-level `ErrorType::X` variants are reserved for
-non-backend paths.
+1. It checks that the plugin lists the sidecar host, and calls `validate` with
+   the parameters of the target. An error returns with no `connect`.
+2. It starts the runtime, with the system status server.
+3. The connect loop. One `connect` has the limit `min(30 s, the time left)`.
+   After an error the runner waits 1 s, then double, to 30 s at most, and calls
+   `connect` again. At the startup deadline it logs the last error and returns
+   it. It returns a configuration error at once.
+4. The accept checks. The runner closes a connection that it rejects, and
+   returns the reason.
+5. The capability report: one log event for each entry.
+6. One `Worker` serves the entry.
 
-Build errors with the constructors in `dynamo_backend_common::error`:
-`invalid_argument`, `engine_shutdown`, `cannot_connect`,
-`connection_timeout` and `stream_incomplete`, or `backend_error` for a
-category that has none:
+How the process ends:
 
-```rust
-use dynamo_backend_common::BackendError;
-use dynamo_backend_common::error::{backend_error, invalid_argument};
+- SIGTERM or SIGINT stops the worker, and the result is `Ok`. The worker
+  withdraws the endpoint, waits the grace period
+  (`DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS`, 5 s by default) and calls
+  `close`. A prefill worker also waits its drain time before `close`:
+  `DYN_PREFILL_DRAIN_TIMEOUT_S` (30 s by default), and at most
+  `DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT` less 5 s.
+- When `lost` resolves, the worker logs `Engine lost; shutting down the
+  worker`, withdraws the endpoint, ends the open calls, waits the grace period
+  and calls `close`. The result of `run` is the error of `lost`. `main` returns
+  it, so the process exits with a failure and its supervisor starts it again.
 
-return Err(invalid_argument(format!("bad param: {reason}")));
-return Err(backend_error(BackendError::Unknown, "engine returned no output"));
-```
+## Test the plugin
 
-Common nested categories: `InvalidArgument`, `CannotConnect`,
-`EngineShutdown`, `StreamIncomplete`, `Cancelled`, `ResponseTimeout`,
-`Disconnected`, `ConnectionTimeout`, `Unknown`.
-
-**Logging**: keep levels consistent across Rust backends so operators
-see the same surface everywhere.
-
-- `tracing::info!` for lifecycle milestones (engine started, cleanup
-  complete). `Worker` already logs "Serving {model} on …" and "Engine
-  cleanup complete" — add your own only for events those don't cover.
-- `tracing::debug!` for per-request events (cancellation, abort).
-- `tracing::warn!` for recoverable problems.
-- `tracing::error!` only for unrecoverable failures.
-
-### Rust Step 7: Run the conformance kit
-
-Before merging, prove your engine satisfies the contract. The
-conformance kit is one call:
+The module `dynamo_backend_common::testing` (cargo feature `testing`) has the
+conformance suite of a plugin. The mocker example runs it in a unit test:
 
 ```rust
 #[tokio::test]
-async fn my_engine_passes_conformance() {
-    // `run_conformance` takes a factory closure rather than a built
-    // engine — the kit constructs a second pristine engine for its
-    // "cleanup-without-start" check.
-    dynamo_backend_common::testing::run_conformance(|| {
-        MyBackend::new(/* your defaults */).expect("construct")
-    })
+async fn mocker_passes_conformance() {
+    run_plugin_conformance(
+        &test_plugin(),
+        &target(DisaggregationMode::Aggregated),
+        ConformanceMode::Token,
+    )
     .await
-    .expect("conformance");
+    .expect("mocker backend must satisfy conformance");
 }
 ```
 
-The kit runs `start`/`generate`/`cleanup` directly against your engine
-— no external service is involved. If your engine needs a real GPU,
-remote model server, or other heavyweight resource to construct, gate
-the test with `#[ignore]` and require an explicit opt-in env var.
+`run_plugin_conformance(plugin, target, mode)` plays the host. It checks, in
+this order:
 
-What it asserts:
+1. `validate` takes the parameters of the target, and `connect` gives a
+   connection that a host accepts, with one tokens entry whose model id is not
+   empty and whose KV event sources have different data-parallel ranks.
+2. One call gives a well-formed stream. For `ConformanceMode::Token` the
+   stream is not empty, has no error, has exactly one last chunk with a finish
+   reason, and the usage of that chunk counts the tokens of the stream. For
+   `ConformanceMode::Encode` the stream is one `Stop` chunk with an encoder
+   result and no tokens.
+3. Eight calls at the same time all end.
+4. A call that is cancelled ends in 2 s with a `Cancelled` last chunk. The
+   suite runs the abort of the call, as a host does.
+5. `lost` did not resolve.
+6. `close` ends in its time limit, two times.
+7. A second `connect` gives the same data-parallel ranks, and `close` ends two
+   times on that connection.
 
-| Check | Failure mode |
+A failure is a `ConformanceFailure` that names the check.
+
+The same module has helpers for the tests of a plugin:
+
+| Helper | What it does |
 |---|---|
-| `start()` returns a non-empty `EngineConfig.model` | `EmptyModelInConfig` |
-| Single `generate()` ends in a terminal chunk | `NoTerminalChunk` |
-| No chunks after the terminal | `ChunkAfterTerminal` |
-| Interleaved `generate()` calls all succeed | `ConcurrentGenerateFailed` |
-| Mid-stream cancel terminates within 2s | `CancellationNotObserved` |
-| Cancelled stream's terminal is `FinishReason::Cancelled` | `CancellationIgnored` |
-| `cleanup()` succeeds twice (idempotent) | `SecondCleanupFailed` |
-| `cleanup()` on a never-started engine succeeds | `CleanupWithoutStartFailed` |
+| `tokens_serving(&entry)` | The serving object of a tokens entry. |
+| `token_call(serving, request, context)` | One token call as a host makes it. It gives a `TokenCall` with the stream out and `abort()`. |
+| `mock_context()` | A context for one call that is not cancelled. |
 
-For tests that don't need a real engine, use `testing::mock_context()`
-or `testing::cancelling_context(after)` to drive `generate` manually.
-
-### Rust Step 8: Run it locally
-
-Three moving parts need to come up: NATS + etcd (discovery and the
-event/request planes), the Dynamo Python frontend (HTTP → backend
-discovery), and your backend.
-
-The fastest path is to copy the **mocker example's
-[`docker-compose.yml`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/examples/mocker/docker-compose.yml)
-and [`Dockerfile.frontend`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/examples/mocker/Dockerfile.frontend)**,
-swap in your image, and run `docker compose up --build`. That brings
-up NATS + etcd + the Python frontend (built from the dynamo workspace
-at the same SHA as your backend) + your backend, all on one network.
-
-For a non-Docker dev loop:
+Run the tests of the toy plugin and of the mocker example with:
 
 ```bash
-cargo build --release
-
-# Ensure NATS + etcd are reachable (NATS_SERVER, ETCD_ENDPOINTS).
-./target/release/my-backend Qwen/Qwen3-0.6B \
-    --namespace dynamo \
-    --component backend \
-    --endpoint generate
-
-# In another shell, start the Python frontend from the dynamo repo:
-python -m dynamo.frontend --http-port 8000
+cargo test -p dynamo-backend-common --test connection_toy_plugin
+cargo test -p dynamo-mocker-backend
 ```
 
-Then send a request:
+## Run it locally
 
-```bash
-curl http://localhost:8000/v1/chat/completions \
-    -H 'Content-Type: application/json' \
-    -d '{
-          "model": "Qwen/Qwen3-0.6B",
-          "messages": [{"role": "user", "content": "hello"}],
-          "max_tokens": 32
-        }'
-```
+The mocker example has a `docker-compose.yml` that starts NATS, etcd, the
+frontend and the mocker backend. See
+[Mocker Backend (Rust)](../../knowledge-base/modular-components/backends/mocker/rust-backend.md).
+To run a plugin of your own in the same way, copy the `docker-compose.yml` and
+the two Dockerfiles of the example and put your binary in the place of
+`dynamo-mocker-backend`.
 
-A successful response has non-empty `choices[0].message.content` and a
-`finish_reason` of `stop` or `length`. `jq -e '.choices[0].finish_reason'`
-is a good one-liner for a CI smoke test.
+The runner reads the log filters from the environment variable `DYN_LOG`, for
+example `DYN_LOG=info,dynamo_backend_common=debug`.
 
-`run` initializes `tracing` from the `DYN_LOG` env var (defaults to
-`info`); set `DYN_LOG=debug` or
-`DYN_LOG=info,dynamo_backend_common=trace` for more detail. `RUST_LOG`
-is not honored — `DYN_LOG` replaces it.
+## Capability report
 
-### Rust reference: mocker backend
+When a host registers a connection, it writes one log event for each entry,
+with the message `capability report`. The event has the fields `engine`,
+`instance_id`, `host`, `endpoint`, `model`, `payload`, `role`, `shapes`,
+`entry`, `functions`, `operations` and `warnings`. `functions` is a JSON object
+with one row for each function of the host. A row is `on`, `on: <note>` or
+`off: <reason>`.
 
-[`lib/backends/common/examples/mocker`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common/examples/mocker)
-is the canonical small-but-complete reference. Lift these patterns:
+Read the report to see what the host does with the entry of your plugin. For
+example, an entry with no readiness signal has the row
+`"hold":"off: the entry has no readiness signal"`.
 
-- Single shared scheduler driving many concurrent streams via a
-  fan-out task and per-request `mpsc` channels.
-- `ActiveRequestGuard` for RAII cleanup that runs on any stream drop.
-- `biased` select with `ctx.stopped()` first, channel second — the
-  shutdown-race fix discussed in Step 4.
-- `cleanup()` signals every active stream via `ctx.stop_generating()`
-  so each yields a clean `Cancelled` terminal instead of an error from
-  channel-close.
+## Not built on this branch
 
-### Rust checklist
+The interface has more than the hosts of this branch use. The capability
+report, or the reason of a rejected connection, names each of these. The last
+row is a rule of the design that has no words in a host.
 
-Before shipping:
+| What | What the hosts of this branch do |
+|---|---|
+| The frames payload and the JSON payload | An entry with one of them is off: `the frames payload is not built on this branch`, `the JSON payload is not built on this branch`. The hosts serve the tokens payload only. |
+| More than one entry for each engine | The host rejects a connection with more than one entry that it can serve: `more than one entry for each engine is not built on this branch`. |
+| A connection with no entries | The host rejects the connection: `a connection with no entries is not built on this branch`. |
+| Other stream shapes | A tokens entry that does not declare one item in and many items out is off: `the entry does not declare one item in and many items out; other shapes are not built on this branch`. An entry that also declares many items in gets the warning `many items in: not built on this branch`. |
+| The load source (`Entry::load`) | The hosts read no load source. For an entry that has one, the row `load` is `off: not built on this branch`. |
+| The controls (`Entry::controls`) | The hosts read no controls. For an entry that has them, the row `controls` is `off: not built on this branch`. |
+| The canary of the plugin (`Entry::canary`) | The hosts send no canary of the plugin. For an entry that has one, the row `canary` is `off: not built on this branch`. On the sidecar host, if the health check of the runtime is on (`DYN_HEALTH_CHECK_ENABLED`) and the operator set a canary payload (`DYN_HEALTH_CHECK_PAYLOAD`), the row is `on: the payload of the operator`. |
+| The LoRA list (`Entry::loras`) | The hosts read no LoRA list. For an entry that has one, the row `lora_cards` is `off: not built on this branch`. The row `lora_load_stock_vllm` is `off: not built on this branch` for each entry. |
+| KV events that the plugin pushes, on the direct host | With KV routing on, the direct host rejects the connection: `KV events that the plugin pushes are not built on the direct host on this branch`. The sidecar host makes the publisher. |
+| A wake route for a held entry, on the direct host | An entry with a readiness signal gets the warning `a held entry has no wake route on this branch`. |
+| A call of a session that is bound to the replica, while the entry is on hold | The design sends this call to the entry on hold. The hosts take the endpoint record out of discovery while the entry is on hold, so the router places no call on the entry, also not a call of a bound session. |
 
-- [ ] `LLMEngine` implemented; `from_args` is inherent (not on the trait).
-- [ ] All errors use `ErrorType::Backend(BackendError::X)`.
-- [ ] `generate` polls `ctx.is_stopped()` between yields and emits
-      `FinishReason::Cancelled` on cancel.
-- [ ] Per-request cleanup uses RAII guards, not just `abort`.
-- [ ] `cleanup` is idempotent.
-- [ ] Conformance kit runs green: `testing::run_conformance(|| ...)`.
-- [ ] Logging levels match the standards in Step 6.
+The words are in
+[`host/report.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/host/report.rs)
+and
+[`host/accept.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/host/accept.rs).
+[`lib/backends/DESIGN.md`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/DESIGN.md)
+has the rules of each of these functions.
 
-### Rust see also
+## Checklist
 
-- [Crate README](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/README.md) — in-tree
-  reference (architecture, file index, contracts at a glance).
-- [`LLMEngine` trait](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/engine.rs) — authoritative contract.
-- [Design notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/CLAUDE.md) — rationale and
-  invariants.
-- [`Worker`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/worker.rs) — runtime
-  lifecycle internals (signal handling, graceful shutdown, model
-  registration).
-- [Conformance kit](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/testing.rs) —
-  `run_conformance`, `mock_context`, `cancelling_context`.
-- [Mocker backend](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/mocker/rust-backend.md) — example user guide.
-- [Python sibling](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/README.md)
-  — Python ABC layered over this crate.
-
-</Tab>
-</Tabs>
+- `hosts` lists only the hosts that the engine supports.
+- `validate` refuses each parameter that `connect` refuses.
+- `connect` keeps `target.connect_timeout`, gives each error one class, and
+  leaves nothing behind when the host drops its future.
+- The description has a shape, and a served name that is not empty.
+- An entry with KV event sources has a KV block size.
+- `call` reads the cancel between two items, ends with one last chunk, and
+  gives the abort of the engine to `ctx.on_abort` before it returns.
+- `close` does nothing at a second call, and the `Drop` of the connection
+  releases the same things.
+- The conformance suite passes.

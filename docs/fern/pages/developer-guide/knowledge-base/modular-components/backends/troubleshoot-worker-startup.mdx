@@ -23,12 +23,15 @@ kubectl logs -n <namespace> <worker-pod> -c runtime --previous   # after a resta
 <Accordion title="Sidecar logs: sidecar gRPC connection attempt failed; retrying">
 
 ```text
-WARN dynamo_sidecar_common::transport: sidecar gRPC connection attempt failed; retrying peer="TensorRT-LLM" endpoint=http://127.0.0.1:30001 pool_slot=1 attempt=31 elapsed=30.049109874s remaining=1769.950890053s ...
+WARN dynamo_backend_common::transport::pool: sidecar gRPC connection attempt failed; retrying peer="SGLang" endpoint=http://127.0.0.1:30001 pool_slot=1 attempt=1 ...
+WARN dynamo_sidecar_common::run: Engine connect failed; the sidecar connects again after the wait error=... wait=1s
 ```
 
-The engine has not opened its gRPC port yet. This is normal while the engine loads the model; the sidecar logs it every 30 seconds and registers as soon as the engine answers. It keeps trying for the startup deadline, 1800 seconds by default. For a model that takes longer to load, raise it with `--grpc-startup-deadline-secs` or `DYN_SIDECAR_GRPC_STARTUP_DEADLINE_SECS` on the sidecar.
+The engine has not opened its gRPC port yet. This is normal while the engine loads the model. One connect of the sidecar takes 30 seconds at most. When it fails, the sidecar logs `Engine connect failed; the sidecar connects again after the wait`, waits (1 second, then double, to 30 seconds at most), and connects again. It registers as soon as the engine answers. It keeps trying for the startup deadline, 1800 seconds by default. For a model that takes longer to load, raise it with `--grpc-startup-deadline-secs` or `DYN_SIDECAR_GRPC_STARTUP_DEADLINE_SECS` on the sidecar.
 
-If the deadline passes, check the engine log for its own startup error, and check that the sidecar's `--grpc-endpoint` matches the engine's gRPC port.
+If the deadline passes, the sidecar logs `Engine connect failed and the startup deadline ended` and exits with a failure. Check the engine log for its own startup error, and check that the sidecar's `--grpc-endpoint` matches the engine's gRPC port.
+
+A configuration error does not wait for the deadline: the sidecar logs `Engine connect failed with a configuration error` and exits at once.
 
 </Accordion>
 <Accordion title="TensorRT-LLM sidecar waits for its whole deadline, or rejects requests without max_tokens">
