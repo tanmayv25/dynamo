@@ -1,18 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `Worker` — runtime lifecycle driver for an [`LLMEngine`].
+//! `Worker`: the sidecar host for one entry of an engine connection.
 //!
-//! Creates the `DistributedRuntime`, starts the engine, registers the
-//! model, serves the endpoint, and runs cleanup on shutdown. Non-generic
-//! over the engine type so a PyO3-wrapped engine can feed in through the
-//! same `Arc<dyn LLMEngine>` path.
+//! The runner connects to the engine and runs the accept checks of the host. The `Worker` gets
+//! the accepted [`Entry`] and the [`HostedConnection`] that the entry came from. It registers
+//! the model, serves the endpoint, follows the readiness of the entry, and ends the
+//! connection: with the stop sequence after a shutdown signal, with the loss sequence after
+//! the connection reports its loss.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::runtime_config::{
     DisaggregatedEndpoint, ModelRuntimeConfig, StructuralTagConfig, TOPOLOGY_TAINT_PREFIX,
 };
@@ -20,6 +22,7 @@ use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder, update_model
 use dynamo_model_card::media_config::{MediaDecoder, MediaFetcher};
 use dynamo_model_card::model_type::{ModelInput, ModelType};
 use dynamo_router_protocol::worker_type::WorkerType;
+use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::config::HealthStatus;
 use dynamo_runtime::engine_routes::EngineRouteCallback;
 use dynamo_runtime::pipeline::network::Ingress;
@@ -27,18 +30,18 @@ use dynamo_runtime::protocols::EndpointId;
 use dynamo_runtime::system_health::ReadinessHold;
 use dynamo_runtime::telemetry::LifecycleOperationRole;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
-use dynamo_runtime::{DistributedRuntime, Runtime};
 use tokio_util::sync::CancellationToken;
 
-use crate::adapter::{EngineAdapter, RawEngineAdapter};
+use crate::adapter::{EngineAdapter, JsonProbeAdapter};
 use crate::admission_gate::{AdmissionEngine, WorkerAdmissionGate};
-use crate::disagg::DisaggregationMode;
-use crate::engine::{
-    EngineConfig, KvEventSource, LLMEngine, MetricsBindings, MetricsCtx, RawEngine,
+use crate::connection::{
+    Description, Entry, EntryServing, KvEventSource, ReleaseRule, Serving, Tokens,
 };
+use crate::disagg::DisaggregationMode;
 use crate::error::{BackendError, DynamoError, ErrorType};
-use crate::experimental::actions::ActionEngine;
 use crate::first_token::FirstTokenSource;
+use crate::host::NOT_BUILT;
+use crate::host::hosted::{CloseOutcome, HostedConnection};
 use crate::publisher::{PublisherHandles, setup_publishers};
 
 /// Default grace-period in seconds between discovery unregister and engine drain.
@@ -49,16 +52,14 @@ const DEFAULT_GRACE_PERIOD_SECS: f64 = 5.0;
 /// Shared with the Python helper so a single env var controls both.
 const GRACE_PERIOD_ENV: &str = "DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS";
 
-/// Default drain budget: max time spent polling `is_quiescent` before cleanup.
-/// Capped at `graceful_shutdown_timeout - CLEANUP_RESERVE_S`.
+/// Default drain budget: how long a prefill worker waits for its KV transfers
+/// before the connection is closed. Capped at
+/// `graceful_shutdown_timeout - CLEANUP_RESERVE_S`.
 const DEFAULT_DRAIN_TIMEOUT_S: f64 = 30.0;
 const DRAIN_TIMEOUT_ENV: &str = "DYN_PREFILL_DRAIN_TIMEOUT_S";
-/// Interval between `engine.is_quiescent()` polls during drain.
-const DRAIN_POLL_INTERVAL_S: f64 = 0.5;
-/// Cadence at which the drain loop emits a progress log.
-const DRAIN_HEARTBEAT_INTERVAL_S: f64 = 5.0;
-/// Budget reserved for `cleanup()` so the drain loop can't consume the whole
-/// graceful-shutdown deadline and trip the hard-exit that skips cleanup.
+/// Budget reserved for the close of the connection so the drain wait can't
+/// consume the whole graceful-shutdown deadline and trip the hard-exit that
+/// skips the close.
 const CLEANUP_RESERVE_S: f64 = 5.0;
 
 /// Operator override for the health-check canary, mirrors the Python helper
@@ -66,7 +67,6 @@ const CLEANUP_RESERVE_S: f64 = 5.0;
 const HEALTH_CHECK_PAYLOAD_ENV: &str = "DYN_HEALTH_CHECK_PAYLOAD";
 
 /// Runtime-system route for replacing this worker's caller-managed model taints.
-const MODEL_TAINT_UPDATE_NAME: &str = "model_taints";
 const MODEL_TAINT_UPDATE_ROUTE: &str = "update/model_taints";
 
 /// Per-worker transport configuration. Explicit values take precedence over
@@ -169,8 +169,8 @@ pub struct WorkerConfig {
     /// without weight files; the engine loads weights itself.
     pub model_name: String,
     /// Public-facing model name (operator CLI override). When unset, the
-    /// served name falls back to `EngineConfig.served_model_name`, then to
-    /// `EngineConfig.model`.
+    /// served name falls back to `Description.served_model_name`, then to
+    /// `Description.model`.
     pub served_model_name: Option<String>,
     /// Whether the engine consumes tokens (`Tokens`) or raw text (`Text`).
     pub model_input: ModelInput,
@@ -189,8 +189,8 @@ pub struct WorkerConfig {
     pub exclude_tools_when_tool_choice_none: bool,
     /// Whether this worker should keep an in-process KV indexer.
     pub enable_local_indexer: bool,
-    /// Kill switch for KV-aware-routing publishers. When `false`, skip
-    /// `engine.kv_event_sources()` and `SnapshotPublisher` setup.
+    /// Kill switch for KV-aware-routing publishers. When `false`, the KV
+    /// event sources of the entry get no publisher.
     pub enable_kv_routing: bool,
     /// Per-endpoint Prometheus metric labels appended to every metric.
     /// Common labels: `("model", "<served-name>")`.
@@ -207,10 +207,11 @@ pub struct WorkerConfig {
     /// `[[Prefill, Decode], [Aggregated]]`; it force-disables the local KV
     /// indexer.
     pub disaggregation_mode: DisaggregationMode,
-    /// Operator override. `Worker` resolves precedence: this field >
-    /// `DYN_HEALTH_CHECK_PAYLOAD` env > `engine.health_check_payload()`.
-    /// Python sets this via `--health-check-payload` / env; Rust-only
-    /// engines leave it `None` and let `Worker` read the env directly.
+    /// Operator override of the canary. `Worker` resolves precedence: this
+    /// field > `DYN_HEALTH_CHECK_PAYLOAD` env. Python sets this via
+    /// `--health-check-payload` / env; Rust-only launchers leave it `None`
+    /// and let `Worker` read the env directly. With neither, the endpoint
+    /// has no canary.
     pub health_check_payload: Option<serde_json::Value>,
     /// Structural-tag guided-decoding policy. Presence enables structural tags.
     pub structural_tag: Option<StructuralTagConfig>,
@@ -219,8 +220,8 @@ pub struct WorkerConfig {
     pub runtime: RuntimeConfig,
     /// When `true`, this worker declares an upstream `Encode` dependency in
     /// its topology `needs`. Meaningful only for `Prefill` and `Aggregated`
-    /// roles -- setting it on `Decode` or `Encode` is rejected at
-    /// `Worker::run` validation time with `BackendError::InvalidArgument`.
+    /// roles -- setting it on `Decode` or `Encode` is rejected when the
+    /// `Worker` starts, with `BackendError::InvalidArgument`.
     pub route_to_encoder: bool,
     /// Publish the worker's engine routes through an auxiliary RL discovery endpoint.
     pub enable_rl: bool,
@@ -275,20 +276,13 @@ impl Default for WorkerConfig {
     }
 }
 
-/// Lifecycle state for [`Worker`].
+/// Whether the `close` of the connection is still owed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LifecycleState {
-    /// `start_engine` has not been called (or shutdown arrived first and
-    /// flipped us straight to `Stopped`).
-    Init,
-    /// `engine.start()` returned successfully; `engine.cleanup()` is owed.
-    Running,
-    /// `engine.start()` raised. The engine may have allocated partial
-    /// state (inner LLM, sockets, background tasks) before failing, so
-    /// `engine.cleanup()` is still owed exactly once.
-    StartFailed,
-    /// Cleanup done. `engine.cleanup()` will not be called again.
-    Stopped,
+    /// The worker holds a live connection: `close` is owed one time.
+    Connected,
+    /// `close` ran. It does not run again.
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,60 +292,44 @@ enum EngineRouteLifecycle {
     ShuttingDown,
 }
 
-/// The serving endpoint's discovery state while the worker runs: whether a
-/// control holds it out, what discovery holds, and the engine's live
-/// readiness. Guarded by the lock that serializes discovery changes while
-/// engine routes run; each register or unregister call then goes through
-/// [`reconcile_discovery`] under that lock.
+/// The serving endpoint's discovery state while the worker runs: what
+/// discovery holds, and the live readiness of the entry. Guarded by the lock
+/// that serializes discovery changes while engine routes run; each register
+/// or unregister call then goes through [`reconcile_discovery`] under that
+/// lock.
 #[derive(Debug)]
 struct Withdrawal {
-    /// A pause or sleep control withdrew the endpoint; only a resume or wake
-    /// control returns it. Set only once the endpoint is out of discovery.
-    by_control: bool,
     /// Whether the endpoint is in discovery after the last successful
     /// change. `None` while unknown: a change that failed or was cancelled
     /// may still have taken effect, so the next reconcile makes its call
     /// again. Some discovery stores refuse to remove an absent instance.
     is_registered: Option<bool>,
-    /// The engine's readiness, if it reports one. Installed once, when the
-    /// engine routes open. Every decision reads its live value; nothing
-    /// caches it.
+    /// The readiness of the entry, if it reports one. Every decision reads
+    /// its live value; nothing caches it.
     readiness: Option<tokio::sync::watch::Receiver<bool>>,
-    /// Asks the readiness follower for a pass. A control notifies it right
-    /// before each discovery call it makes, so a call the control does not
-    /// finish is made again.
-    retry: Arc<tokio::sync::Notify>,
     /// Test seam: decides how each discovery call goes.
     #[cfg(test)]
     discovery_gate: Option<Arc<DiscoveryGate>>,
 }
 
-impl Default for Withdrawal {
-    fn default() -> Self {
+impl Withdrawal {
+    fn new(readiness: Option<tokio::sync::watch::Receiver<bool>>) -> Self {
         Self {
-            by_control: false,
             // Serving starts by registering the endpoint.
             is_registered: Some(true),
-            readiness: None,
-            retry: Arc::new(tokio::sync::Notify::new()),
+            readiness,
             #[cfg(test)]
             discovery_gate: None,
         }
     }
-}
 
-impl Withdrawal {
-    /// The engine's latest readiness, read now: `true` while it takes new
-    /// requests, and for an engine that reports no readiness.
+    /// The latest readiness of the entry, read now: `true` while the engine
+    /// takes new requests, and for an entry that reports no readiness. It is
+    /// whether the serving endpoint belongs in discovery.
     fn is_engine_ready(&self) -> bool {
         self.readiness
             .as_ref()
             .is_none_or(|readiness| *readiness.borrow())
-    }
-
-    /// Whether the serving endpoint belongs in discovery now.
-    fn should_be_registered(&self) -> bool {
-        !self.by_control && self.is_engine_ready()
     }
 }
 
@@ -435,379 +413,169 @@ impl DiscoveryGate {
     }
 }
 
-/// Delay before retrying a discovery change that following engine readiness
-/// could not make.
+/// Delay before retrying a discovery change that following the readiness of
+/// the entry could not make.
 const READINESS_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-/// An engine a host drives, tagged by request modality: the sidecar [`Worker`]
-/// or the direct-mode host in [`crate::direct`]. The variants share the
-/// lifecycle (driven via the forwarders below); they differ in the adapter
-/// that serves their requests: `Llm` → token pipeline ([`EngineAdapter`]),
-/// `Raw` → JSON passthrough ([`RawEngineAdapter`]) for media, `Action` →
-/// opaque bidirectional frames. A new media modality is a new `Raw` engine,
-/// not a new variant.
-#[derive(Clone)]
-#[non_exhaustive]
-pub enum EngineKind {
-    Llm(Arc<dyn LLMEngine>),
-    Raw(Arc<dyn RawEngine>),
-    /// Experimental; served in direct mode only. See
-    /// [`crate::experimental::actions`].
-    Action(Arc<dyn ActionEngine>),
-}
-
-impl EngineKind {
-    pub(crate) async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.start(worker_id).await,
-            EngineKind::Raw(e) => e.start(worker_id).await,
-            EngineKind::Action(e) => e.start(worker_id).await,
-        }
-    }
-
-    pub(crate) async fn cleanup(&self) -> Result<(), DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.cleanup().await,
-            EngineKind::Raw(e) => e.cleanup().await,
-            EngineKind::Action(e) => e.cleanup().await,
-        }
-    }
-
-    /// See [`LLMEngine::is_quiescent`].
-    async fn is_quiescent(&self) -> Result<Option<bool>, DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.is_quiescent().await,
-            EngineKind::Raw(e) => e.is_quiescent().await,
-            EngineKind::Action(_) => Ok(None),
-        }
-    }
-
-    async fn setup_metrics(&self, ctx: MetricsCtx<'_>) -> Result<MetricsBindings, DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.setup_metrics(ctx).await,
-            EngineKind::Raw(e) => e.setup_metrics(ctx).await,
-            EngineKind::Action(_) => Ok(MetricsBindings::default()),
-        }
-    }
-
-    /// See [`LLMEngine::engine_lost`].
-    pub(crate) async fn engine_lost(&self) -> DynamoError {
-        match self {
-            EngineKind::Llm(e) => e.engine_lost().await,
-            EngineKind::Raw(e) => e.engine_lost().await,
-            EngineKind::Action(e) => e.engine_lost().await,
-        }
-    }
-
-    /// See [`LLMEngine::readiness`].
-    fn readiness(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
-        match self {
-            EngineKind::Llm(e) => e.readiness(),
-            // Raw media and action engines report no readiness of their own.
-            EngineKind::Raw(_) | EngineKind::Action(_) => None,
-        }
-    }
-
-    pub(crate) async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.kv_event_sources().await,
-            // Raw media and action engines have no block-structured KV cache to route on.
-            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(Vec::new()),
-        }
-    }
-
-    async fn health_check_payload(&self) -> Result<Option<serde_json::Value>, DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.health_check_payload().await,
-            EngineKind::Raw(e) => e.health_check_payload().await,
-            EngineKind::Action(_) => Ok(None),
-        }
-    }
-
-    fn tensor_model_config(&self) -> Option<dynamo_model_card::tensor_model::TensorModelConfig> {
-        match self {
-            EngineKind::Llm(_) | EngineKind::Action(_) => None,
-            EngineKind::Raw(engine) => engine.tensor_model_config(),
-        }
-    }
-
-    async fn supported_controls(&self) -> Result<Vec<String>, DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.supported_controls().await,
-            // Raw media and action engines advertise no semantic engine controls.
-            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(Vec::new()),
-        }
-    }
-
-    async fn engine_control(
-        &self,
-        control: String,
-        body: serde_json::Value,
-    ) -> Result<serde_json::Value, DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.engine_control(control, body).await,
-            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(serde_json::json!({
-                "status": "error",
-                "message": format!("unsupported engine control: {control}"),
-            })),
-        }
-    }
-
-    fn validate_engine_control(
-        &self,
-        control: &str,
-        body: &serde_json::Value,
-    ) -> Result<(), DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.validate_engine_control(control, body),
-            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(()),
-        }
-    }
-
-    async fn supported_updates(&self) -> Result<Vec<String>, DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.supported_updates().await,
-            // Raw media and action engines advertise no semantic engine updates.
-            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(Vec::new()),
-        }
-    }
-
-    async fn engine_update(
-        &self,
-        update: String,
-        body: serde_json::Value,
-    ) -> Result<serde_json::Value, DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.engine_update(update, body).await,
-            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(serde_json::json!({
-                "status": "error",
-                "message": format!("unsupported engine update: {update}"),
-            })),
-        }
-    }
-
-    async fn on_endpoint_ready(
-        &self,
-        endpoint: dynamo_runtime::component::Endpoint,
-    ) -> Result<(), DynamoError> {
-        match self {
-            EngineKind::Llm(e) => e.on_endpoint_ready(endpoint).await,
-            // Raw media and action engines publish no discovery records of their own.
-            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(()),
-        }
-    }
-
-    /// Raw media engines (image/video/audio) register name-only — the engine
-    /// loads the model itself and the model has no LLM artifacts (tokenizer /
-    /// chat template / config.json) for Dynamo to fetch.
-    fn is_raw(&self) -> bool {
-        matches!(self, EngineKind::Raw(_))
-    }
-}
-
-/// Runtime host for an engine (an [`LLMEngine`] or a [`RawEngine`]).
+/// The sidecar host for one entry of an engine connection.
 ///
-/// `run()` creates the distributed runtime, calls `engine.start()`,
-/// registers the model, serves the endpoint, and calls
-/// `engine.cleanup()` on shutdown (guaranteed once `start()` succeeded).
+/// The runner made the connection and accepted the entry.
+/// [`run_with_drt`](Self::run_with_drt) registers the model, serves the
+/// endpoint and, at the end, closes the connection one time.
 pub struct Worker {
-    engine: EngineKind,
-    config: WorkerConfig,
+    /// What the entry serves. `description.worker` has the worker settings.
+    description: Description,
+    /// The serving object of the entry: each request is one call.
+    serving: Arc<dyn Serving<Tokens>>,
+    /// The KV event sources of the entry, until the publishers take them. A
+    /// source that the plugin pushes is `Send` and not `Sync`; the mutex
+    /// keeps the worker `Sync`, so that a host can spawn its future.
+    kv_events: parking_lot::Mutex<Vec<KvEventSource>>,
+    /// The connection that the entry came from. The worker ends it with
+    /// `close`, which fires the calls token first.
+    connection: HostedConnection,
+    /// Fired when the connection reports its loss, before the shutdown
+    /// token. The shutdown then runs the loss sequence.
+    engine_lost: CancellationToken,
+    /// How long `connect` took: the value of the model load time gauge.
+    connect_time: Duration,
     state: LifecycleState,
-    /// Gates administrative engine routes so they cannot run before the serving
+    /// Gates the administrative routes so they cannot run before the serving
     /// endpoint is registered or after shutdown begins. Concurrent read guards
     /// let independent routes run in parallel while shutdown waits for accepted
-    /// Rust route futures to exit.
+    /// route futures to exit.
     engine_route_lifecycle: Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
-    /// Serializes discovery changes while engine routes run (pause and resume
-    /// controls, following engine readiness) and shutdown's final lifecycle
-    /// transition, and holds what each decision reads, so a resume cannot
-    /// re-register a stale worker.
+    /// Serializes discovery changes while engine routes run (following the
+    /// readiness of the entry) and shutdown's final lifecycle transition, and
+    /// holds what each decision reads, so a readiness pass cannot re-register
+    /// a worker that shuts down.
     engine_route_mutation: Arc<tokio::sync::Mutex<Withdrawal>>,
-    /// Signals in-flight Rust administrative route futures to stop. Engine
-    /// adapters that detach work (such as a separately scheduled language
-    /// runtime task) remain responsible for cancelling that work themselves.
+    /// Signals in-flight administrative route futures and discovery changes
+    /// to stop.
     engine_route_shutdown: CancellationToken,
-    /// Cancelled as `engine.cleanup()` starts; see `EngineAdapter::with_engine_cleanup`.
-    engine_cleanup: CancellationToken,
-    /// KV-aware-routing publisher handles. Drained in `cleanup_once` while NATS is alive.
+    /// KV-aware-routing publisher handles. Dropped in `cleanup_once` while NATS is alive.
     publishers: Option<PublisherHandles>,
-    /// Framework-owned lifecycle gauges. Set in `setup_publishing` after
-    /// `engine.start()` succeeds; observed in `cleanup_once` and the drain
-    /// step. Always present once `start()` returns Ok, independent of
-    /// whether the engine returned a component publisher.
+    /// Framework-owned lifecycle gauges. Set in `setup_publishing`; observed
+    /// in `cleanup_once` and the drain step.
     lifecycle: Option<crate::metrics::LifecycleGauges>,
     /// This worker's backend admission gate, which its token pipeline admits
     /// network requests through. Created as the worker serves, for its
-    /// component; anything else serving for this worker holds a clone.
+    /// component.
     admission_gate: WorkerAdmissionGate,
 }
 
 impl Worker {
-    /// Build a `Worker` for a token-pipeline [`LLMEngine`].
-    pub fn new(engine: Arc<dyn LLMEngine>, config: WorkerConfig) -> Self {
-        Self::with_engine(EngineKind::Llm(engine), config)
-    }
-
-    /// Build a `Worker` for a raw media-pipeline [`RawEngine`]
-    /// (image/video/audio generation).
-    pub fn new_raw(engine: Arc<dyn RawEngine>, config: WorkerConfig) -> Self {
-        Self::with_engine(EngineKind::Raw(engine), config)
-    }
-
-    /// Build a `Worker` for an engine of any kind, as an engine plugin's factory returns it.
-    /// [`run`](Self::run) and [`run_with_drt`](Self::run_with_drt) reject a kind the `Worker`
-    /// does not serve.
-    pub fn from_kind(engine: EngineKind, config: WorkerConfig) -> Self {
-        Self::with_engine(engine, config)
-    }
-
-    fn with_engine(engine: EngineKind, config: WorkerConfig) -> Self {
-        Self {
-            engine,
-            config,
-            state: LifecycleState::Init,
+    /// A `Worker` for an entry that the host accepted, and the connection that
+    /// gave it. The worker serves the tokens payload: an entry with another
+    /// payload is an invalid argument.
+    pub fn new(entry: Entry, connection: HostedConnection) -> Result<Self, DynamoError> {
+        let Entry {
+            description,
+            serving,
+            readiness,
+            kv_events,
+            ..
+        } = entry;
+        let EntryServing::Tokens(serving) = serving else {
+            return Err(err(
+                ErrorType::Backend(BackendError::InvalidArgument),
+                format!(
+                    "the worker serves the tokens payload; the payload of entry '{}' is {NOT_BUILT}",
+                    description.endpoint_name()
+                ),
+            ));
+        };
+        Ok(Self {
+            description,
+            serving,
+            kv_events: parking_lot::Mutex::new(kv_events),
+            connection,
+            engine_lost: CancellationToken::new(),
+            connect_time: Duration::ZERO,
+            state: LifecycleState::Connected,
             engine_route_lifecycle: Arc::new(tokio::sync::RwLock::new(
                 EngineRouteLifecycle::Starting,
             )),
-            engine_route_mutation: Arc::new(tokio::sync::Mutex::new(Withdrawal::default())),
+            engine_route_mutation: Arc::new(tokio::sync::Mutex::new(Withdrawal::new(readiness))),
             engine_route_shutdown: CancellationToken::new(),
-            engine_cleanup: CancellationToken::new(),
             publishers: None,
             lifecycle: None,
             admission_gate: WorkerAdmissionGate::default(),
-        }
+        })
     }
 
-    /// Admit this worker's requests through `admission_gate`, a handle its
-    /// caller also gave the worker's engine, so the engine's own registrations
-    /// size the gate the worker admits through rather than another.
-    pub fn with_admission_gate(mut self, admission_gate: WorkerAdmissionGate) -> Self {
-        self.admission_gate = admission_gate;
+    /// How long the `connect` that gave the connection took. The worker
+    /// reports it as the model load time.
+    pub fn with_connect_time(mut self, connect_time: Duration) -> Self {
+        self.connect_time = connect_time;
         self
     }
 
-    /// Lifecycle driver. Takes owned `self` — `Worker` is single-shot and
-    /// cannot be reused after `run()` returns.
+    /// Serve the entry on the runtime of the sidecar until `shutdown` fires or
+    /// the connection reports its loss. Takes owned `self`: a `Worker` is
+    /// single-shot.
     ///
-    /// Shutdown sequence (mirrors `graceful_shutdown_with_discovery` in
+    /// The stop sequence, after `shutdown` (mirrors
+    /// `graceful_shutdown_with_discovery` in
     /// `components/src/dynamo/common/utils/graceful_shutdown.py`):
-    ///   1. `endpoint.unregister_endpoint_instance()` — router stops routing.
+    ///   1. Withdraw: `endpoint.unregister_endpoint_instance()`, so the router
+    ///      places no new call.
     ///   2. Sleep `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS` (default 5s) to
     ///      let in-flight router decisions complete.
-    ///   3. Poll `engine.is_quiescent()` until it returns true or the drain
-    ///      budget (`DYN_PREFILL_DRAIN_TIMEOUT_S`, default 30s) expires.
-    ///   4. `engine.cleanup()` — release engine resources while NATS / etcd
-    ///      are still reachable.
-    ///   5. Return — caller (`run.rs`) drives `runtime.shutdown()` for
-    ///      request-plane drain and transport teardown.
+    ///   3. A prefill worker waits its drain budget
+    ///      (`DYN_PREFILL_DRAIN_TIMEOUT_S`, default 30s), so that a decode
+    ///      peer can pull the KV data.
+    ///   4. `close` of the connection, while NATS / etcd are still reachable.
+    ///      The calls token fires first: a call that is still open ends with
+    ///      an engine-shutdown error.
+    ///   5. Return. The caller drives `runtime.shutdown()` for request-plane
+    ///      drain and transport teardown.
     ///
-    /// A SIGTERM/SIGINT listener is installed at the top of `run` and
-    /// shared via a [`CancellationToken`]:
-    ///   * Pre-start signal (during `DistributedRuntime` construction):
-    ///     the post-DRT cancellation check returns `Ok(())` cleanly and
-    ///     `engine.start()` is never called.
-    ///   * Mid-start signal: `engine.start()` is allowed to complete (we
-    ///     never cancel a partially-initialized engine mid-flight); the
-    ///     post-start cancellation check then runs the orchestrator
-    ///     directly without entering the serve loop.
-    ///   * Mid-serve signal: the serve loop's [`tokio::select`] picks up
-    ///     the same token and runs the orchestrator.
+    /// The loss sequence, after the connection reports its loss:
+    ///   1. Withdraw.
+    ///   2. Fire the calls token: the open calls end at once.
+    ///   3. The grace period.
+    ///   4. `close` of the connection.
+    ///   5. Return the error of the loss, so the process exits with a failure
+    ///      and its supervisor restarts it.
     ///
-    /// `engine.cleanup()` is guaranteed to run exactly once if
-    /// `engine.start()` succeeded, regardless of which path led to shutdown.
-    pub async fn run(self, runtime: Runtime) -> Result<(), DynamoError> {
-        // Validate the worker config up front so misconfiguration surfaces
-        // before any signal handlers, tokio tasks, or runtime construction.
-        // The same validation is also reachable via `run_inner`, but doing
-        // it here means a user who passes an unsupported `model_input`
-        // doesn't pay the cost of installing signal handlers and spawning
-        // a listener task just to get an InvalidArgument error.
-        validate_model_input(self.config.model_input, &self.engine)?;
-        validate_route_to_encoder(&self.config)?;
-
-        // Install the OS signal handlers synchronously, before spawning
-        // anything, so a SIGTERM delivered between this point and the
-        // task's first poll is captured by the kernel-side handler rather
-        // than the OS default (which would terminate the process abruptly).
-        // `Signal::recv` then drives the shared cancellation token.
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .map_err(|e| {
-                err(
-                    ErrorType::Backend(BackendError::Unknown),
-                    format!("install SIGTERM handler: {e}"),
-                )
-            })?;
-        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            .map_err(|e| {
-                err(
-                    ErrorType::Backend(BackendError::Unknown),
-                    format!("install SIGINT handler: {e}"),
-                )
-            })?;
-
-        // Single shared shutdown signal observed across all phases. The
-        // background task only flips the token; lifecycle transitions stay
-        // on this owned Worker instance.
-        let shutdown_token = CancellationToken::new();
-        let signal_token = shutdown_token.clone();
-        let signal_handle = tokio::spawn(async move {
-            tokio::select! {
-                _ = sigterm.recv() => tracing::info!("SIGTERM received"),
-                _ = sigint.recv() => tracing::info!("SIGINT received"),
-            }
-            signal_token.cancel();
-        });
-
-        let outcome = self.run_with_shutdown(runtime, None, shutdown_token).await;
-        signal_handle.abort();
-        let _ = signal_handle.await;
-        outcome
-    }
-
-    /// Run on the sidecar's already-connected runtime and process shutdown token.
-    /// Registration, drain and cleanup retain the ordinary Worker behavior.
+    /// A loss that arrives after `shutdown` fired does not change the stop
+    /// sequence. `close` runs one time on each path, also when serving fails
+    /// before the endpoint is up.
     pub async fn run_with_drt(
-        self,
+        mut self,
         drt: DistributedRuntime,
         shutdown: CancellationToken,
     ) -> Result<(), DynamoError> {
-        validate_model_input(self.config.model_input, &self.engine)?;
-        validate_route_to_encoder(&self.config)?;
-        self.run_with_shutdown(drt.runtime().clone(), Some(drt), shutdown)
-            .await
-    }
-
-    async fn run_with_shutdown(
-        mut self,
-        runtime: Runtime,
-        drt: Option<DistributedRuntime>,
-        shutdown_token: CancellationToken,
-    ) -> Result<(), DynamoError> {
         // Mirror `dynamo_runtime::Worker::execute`'s shutdown deadline:
-        // once a signal arrives, the orchestrator + cleanup must finish
+        // once a signal arrives, the orchestrator + close must finish
         // within `DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT` seconds (plus the
         // grace-period sleep, which is a fixed wait rather than a hang
         // risk), otherwise we exit(911). Healthy long-running workers
-        // never hit this — the timer only starts after `shutdown_token`
-        // is cancelled. A lost engine starts the same shutdown.
-        let engine = self.engine.clone();
+        // never hit this — the timer only starts after `shutdown` is
+        // cancelled. A lost connection starts the same timer.
+        let runtime = drt.runtime().clone();
+        let connection = self.connection.clone();
+        let engine_lost = self.engine_lost.clone();
         let outcome = {
-            let inner_fut = self.run_inner(runtime.clone(), drt, &shutdown_token);
+            let inner_fut = self.run_inner(drt, &shutdown);
             tokio::pin!(inner_fut);
 
             let (finished, lost) = tokio::select! {
                 biased;
                 result = &mut inner_fut => (Some(result), None),
-                _ = shutdown_token.cancelled() => (None, None),
-                error = engine.engine_lost() => (None, Some(error)),
+                _ = shutdown.cancelled() => (None, None),
+                error = connection.lost() => (None, Some(error)),
             };
             match finished {
                 Some(result) => result,
                 None => {
                     if let Some(error) = &lost {
                         tracing::error!(%error, "Engine lost; shutting down the worker");
-                        shutdown_token.cancel();
+                        // Before the shutdown token, so that the shutdown
+                        // reads the loss.
+                        engine_lost.cancel();
+                        shutdown.cancel();
                     }
                     runtime.mark_shutting_down();
                     let timeout = graceful_shutdown_timeout();
@@ -843,180 +611,123 @@ impl Worker {
             }
         };
 
-        // Final safety net: guarantee engine.cleanup() runs if start()
-        // succeeded. No-op if cleanup already ran via the orchestrator.
+        // Final safety net: the connection is closed on every path. No-op if
+        // the orchestrator already closed it.
         runtime.mark_shutting_down();
         self.cleanup_once().await;
 
         outcome
     }
 
-    /// Connect with per-worker transport settings, start the engine, and serve
-    /// requests until shutdown. The caller owns signal handling and cleanup.
+    /// Resolve the endpoint of the entry, set up its publishers, and serve
+    /// requests until shutdown. The caller owns the close of the connection.
     async fn run_inner(
         &mut self,
-        runtime: Runtime,
-        drt: Option<DistributedRuntime>,
+        drt: DistributedRuntime,
         shutdown: &CancellationToken,
     ) -> Result<(), DynamoError> {
-        // model_input was already validated at the top of `run`; re-checking
-        // here would double-error on misconfig.
-        let drt = match drt {
-            Some(drt) => drt,
-            None => {
-                let config = self.config.runtime.to_distributed_config().map_err(|e| {
-                    err(
-                        ErrorType::Backend(BackendError::InvalidArgument),
-                        format!("distributed runtime config: {e}"),
-                    )
-                })?;
-                let result = DistributedRuntime::new(runtime, config).await;
-                // A signal cancels DRT initialization through the runtime token.
-                // Preserve the clean pre-start shutdown contract before mapping
-                // independent connection failures to CannotConnect.
-                if shutdown.is_cancelled() {
-                    return Ok(());
-                }
-                result.map_err(|e| {
-                    err(
-                        ErrorType::Backend(BackendError::CannotConnect),
-                        format!("distributed runtime: {e}"),
-                    )
-                })?
-            }
-        };
-        tracing::debug!("distributed runtime connected");
+        // Before anything is published: a setting that the worker cannot
+        // serve fails with nothing in discovery.
+        validate_llm_model_input(self.description.worker.model_input)?;
+        validate_route_to_encoder(&self.description.worker)?;
 
+        let (namespace, component_name, endpoint_name) = {
+            let config = &self.description.worker;
+            (
+                config.namespace.clone(),
+                config.component.clone(),
+                config.endpoint.clone(),
+            )
+        };
         let component = drt
-            .namespace(&self.config.namespace)
-            .and_then(|ns| ns.component(&self.config.component))
+            .namespace(&namespace)
+            .and_then(|ns| ns.component(&component_name))
             .map_err(|e| {
                 err(
                     ErrorType::Backend(BackendError::CannotConnect),
                     format!("component: {e}"),
                 )
             })?;
-        let endpoint = component.endpoint(&self.config.endpoint);
+        let endpoint = component.endpoint(&endpoint_name);
         tracing::debug!(
-            namespace = %self.config.namespace,
-            component = %self.config.component,
-            endpoint = %self.config.endpoint,
+            namespace = %namespace,
+            component = %component_name,
+            endpoint = %endpoint_name,
             "component and endpoint resolved"
         );
 
-        // Shutdown arrived during DRT construction; engine never started,
-        // nothing to clean up.
+        // Shutdown arrived before the worker published anything. The caller
+        // closes the connection.
         if shutdown.is_cancelled() {
-            tracing::info!("Shutdown signal observed before engine.start(); exiting cleanly");
+            tracing::info!("Shutdown signal observed before the worker served; exiting cleanly");
             return Ok(());
         }
 
-        // Pull the worker's unique runtime ID from the DRT before handing it
-        // to the engine. Backed by `discovery_client.instance_id()` so it is
-        // unique-per-replica by construction; engines see only an opaque
-        // `worker_id`.
-        let worker_id = drt.connection_id();
-        let engine_start = std::time::Instant::now();
-        let engine_config = self.start_engine(worker_id).await?;
-        let model_load_time_seconds = engine_start.elapsed().as_secs_f64();
-        tracing::debug!(
-            model = %engine_config.model,
-            worker_id,
-            model_load_time_seconds,
-            "engine.start() complete"
+        let engine_metrics = crate::metrics::EngineMetrics::with_model(
+            endpoint.clone(),
+            &self.description.model,
+            self.description.served_model_name.as_deref(),
         );
 
-        // Engine builds its EngineMetrics once. `setup_metrics` is the
-        // single hook for both foreign-registry expfmt callbacks (side-
-        // effect on engine_metrics) and the structured component publisher
-        // (returned in MetricsBindings).
-        let engine_metrics =
-            crate::metrics::EngineMetrics::with_engine_config(endpoint.clone(), &engine_config);
-
         // Framework-owned lifecycle gauges (cleanup_time, drain_time,
-        // model_load_time) — always emitted, regardless of engine opt-in.
+        // model_load_time) — always emitted.
         let lifecycle =
-            crate::metrics::LifecycleGauges::new(&engine_metrics, model_load_time_seconds)?;
+            crate::metrics::LifecycleGauges::new(&engine_metrics, self.connect_time.as_secs_f64())?;
 
-        self.setup_publishing(
-            &endpoint,
-            &engine_config,
-            &engine_metrics,
-            model_load_time_seconds,
-            lifecycle,
-        )
-        .await?;
+        self.setup_publishing(&endpoint, lifecycle).await?;
 
-        // Mid-start signal: engine.start() ran to completion but a signal
-        // arrived during it. Skip the serve loop and run the orchestrator
-        // directly so `engine.cleanup()` still runs while the runtime is
-        // alive.
+        // A signal arrived while the publishers were set up. Skip the serve
+        // loop and run the orchestrator directly, so that `close` still runs
+        // while the runtime is alive.
         if shutdown.is_cancelled() {
-            tracing::info!("Shutdown signal observed during engine.start(); running orchestrator");
+            tracing::info!(
+                "Shutdown signal observed before the endpoint started; running orchestrator"
+            );
             self.orchestrator_steps(&endpoint).await;
             return Ok(());
         }
 
-        self.serve_with_orchestrator(&engine_config, endpoint, shutdown.clone())
+        self.serve_with_orchestrator(endpoint, shutdown.clone())
             .await
     }
 
-    /// Build KV-event publishers and the `SnapshotPublisher` from the
-    /// engine's declarations. KV events flow on the engine's own threads
-    /// (via Push or ZMQ); snapshot writes flow through the publisher
-    /// inline (no polling, no GIL on the framework side). KV/snapshot setup is skipped when the
-    /// engine declares neither source, and KV events additionally require a block size. The
-    /// lifecycle publisher is independent of those engine declarations.
+    /// Build the KV-event publishers from the KV event sources of the entry.
+    /// KV events flow on the engine's own threads (pushed, or over ZMQ). The
+    /// setup is skipped when KV routing is off or the entry has no source, and
+    /// KV events additionally require a block size. The lifecycle gauges are
+    /// independent of the sources.
     async fn setup_publishing(
         &mut self,
         endpoint: &dynamo_runtime::component::Endpoint,
-        engine_config: &EngineConfig,
-        engine_metrics: &crate::metrics::EngineMetrics,
-        model_load_time_seconds: f64,
         lifecycle: crate::metrics::LifecycleGauges,
     ) -> Result<(), DynamoError> {
-        let ctx = crate::engine::MetricsCtx {
-            model: &engine_config.model,
-            component: &self.config.component,
-            model_load_time_seconds,
-            metrics: engine_metrics,
-        };
-        let bindings = self.engine.setup_metrics(ctx).await?;
-
-        if !self.config.enable_kv_routing {
-            tracing::debug!("enable_kv_routing=false; skipping kv/snapshot publishers");
-            self.lifecycle = Some(lifecycle);
+        self.lifecycle = Some(lifecycle);
+        let config = &self.description.worker;
+        if !config.enable_kv_routing {
+            tracing::debug!("enable_kv_routing=false; skipping kv publishers");
             return Ok(());
         }
-        let first_token_source = if matches!(&self.engine, EngineKind::Llm(_)) {
-            let (worker_type, _) = resolve_worker_type_and_needs(&self.config);
-            FirstTokenSource::for_endpoint(endpoint, worker_type).await
-        } else {
-            None
-        };
-        let kv_sources = self.engine.kv_event_sources().await?;
-        if kv_sources.is_empty() && bindings.dp_ranks.is_empty() {
-            tracing::debug!(
-                "engine returned no KV sources / dp_ranks; skipping KV/snapshot publishers"
-            );
+        let (worker_type, _) = resolve_worker_type_and_needs(config);
+        let first_token_source = FirstTokenSource::for_endpoint(endpoint, worker_type).await;
+        let kv_sources = std::mem::take(self.kv_events.get_mut());
+        if kv_sources.is_empty() {
+            tracing::debug!("the entry has no KV event sources; skipping KV publishers");
             self.publishers = Some(PublisherHandles::lifecycle_only(first_token_source));
-            self.lifecycle = Some(lifecycle);
             return Ok(());
         }
-        let enable_local_indexer = self.config.effective_enable_local_indexer();
-        // None for raw engines (no block-structured KV cache).
-        let kv_cache_block_size = engine_config
-            .llm
+        let enable_local_indexer = config.effective_enable_local_indexer();
+        let kv_cache_block_size = self
+            .description
+            .tokens
             .as_ref()
-            .and_then(|l| l.kv_cache_block_size);
+            .and_then(|tokens| tokens.kv_cache_block_size);
         tracing::debug!(
             kv_sources = kv_sources.len(),
-            snapshot_dp_ranks = bindings.dp_ranks.len(),
             enable_local_indexer,
             kv_cache_block_size = ?kv_cache_block_size,
             "Starting KV-aware-routing publishers"
         );
-        let kv_state_endpoint = match &self.config.kv_state_endpoint {
+        let kv_state_endpoint = match &config.kv_state_endpoint {
             Some(endpoint) => endpoint.clone(),
             None => {
                 let endpoint = endpoint.id();
@@ -1030,99 +741,16 @@ impl Worker {
         let handles = setup_publishers(
             endpoint,
             &kv_state_endpoint,
-            engine_metrics,
             kv_sources,
-            bindings.dp_ranks,
-            bindings.on_publisher_ready,
             kv_cache_block_size,
             enable_local_indexer,
             first_token_source,
-        )
-        .await?;
+        )?;
         self.publishers = Some(handles);
-        self.lifecycle = Some(lifecycle);
-        Ok(())
-    }
-
-    /// Register advertised engine controls on the runtime system server.
-    async fn register_engine_controls(
-        &self,
-        endpoint: &dynamo_runtime::component::Endpoint,
-    ) -> Result<(), DynamoError> {
-        let controls = self.engine.supported_controls().await?;
-        if controls.is_empty() {
-            tracing::debug!("engine returned no management controls");
-            return Ok(());
-        }
-
-        let registry = endpoint.drt().engine_routes();
-        let control_count = controls.len();
-        for control_name in controls {
-            let callback = engine_control_callback(control_name.clone(), self.engine.clone());
-            let callback = wrap_engine_control_callback(
-                control_name.clone(),
-                callback,
-                self.engine.clone(),
-                endpoint.clone(),
-                self.engine_route_lifecycle.clone(),
-                self.engine_route_mutation.clone(),
-                self.engine_route_shutdown.clone(),
-            );
-            // Namespace control routes under `/engine/control/<name>` so they
-            // share the `/engine/{*path}` route without colliding with updates.
-            registry.register(&format!("control/{control_name}"), callback);
-        }
-        tracing::info!(control_count, "registered engine management controls");
-        Ok(())
-    }
-
-    /// Register advertised engine updates on the runtime system server.
-    ///
-    /// Updates are a sibling surface to controls for operations that mutate
-    /// engine-managed assets. They register under
-    /// `/engine/update/<name>` and, unlike controls, never toggle discovery
-    /// registration. They still share the administrative lifecycle gate so
-    /// startup and shutdown cannot race an engine mutation.
-    async fn register_engine_updates(
-        &self,
-        endpoint: &dynamo_runtime::component::Endpoint,
-    ) -> Result<(), DynamoError> {
-        let updates = self.engine.supported_updates().await?;
-        if updates.is_empty() {
-            tracing::debug!("engine returned no management updates");
-            return Ok(());
-        }
-
-        let registry = endpoint.drt().engine_routes();
-        let update_count = updates.len();
-        if updates.iter().any(|name| name == MODEL_TAINT_UPDATE_NAME) {
-            return Err(err(
-                ErrorType::Backend(BackendError::InvalidArgument),
-                format!(
-                    "engine update '{MODEL_TAINT_UPDATE_NAME}' conflicts with reserved Dynamo route /engine/{MODEL_TAINT_UPDATE_ROUTE}"
-                ),
-            ));
-        }
-        for update_name in updates {
-            let callback = engine_update_callback(
-                update_name.clone(),
-                self.engine.clone(),
-                self.engine_route_lifecycle.clone(),
-                self.engine_route_shutdown.clone(),
-            );
-            // Namespace update routes under `/engine/update/<name>`.
-            registry.register(&format!("update/{update_name}"), callback);
-        }
-        tracing::info!(update_count, "registered engine management updates");
         Ok(())
     }
 
     async fn activate_engine_routes(&self) {
-        // Every control that passes the lifecycle gate, and the follower,
-        // decide on the engine's live readiness: install it before the routes
-        // open. The engine is asked once.
-        let readiness = self.engine.readiness();
-        self.engine_route_mutation.lock().await.readiness = readiness;
         let mut lifecycle = self.engine_route_lifecycle.write().await;
         debug_assert_eq!(*lifecycle, EngineRouteLifecycle::Starting);
         *lifecycle = EngineRouteLifecycle::Running;
@@ -1137,8 +765,8 @@ impl Worker {
 
     /// Register the Dynamo-owned model taint update on the runtime system server.
     ///
-    /// Unlike engine-advertised updates, this mutates the worker's discovery
-    /// metadata and therefore applies uniformly to every engine implementation.
+    /// It mutates the worker's discovery metadata and therefore applies
+    /// uniformly to every engine.
     fn register_model_taint_update_route(&self, endpoint: &dynamo_runtime::component::Endpoint) {
         endpoint.drt().engine_routes().register(
             MODEL_TAINT_UPDATE_ROUTE,
@@ -1150,9 +778,9 @@ impl Worker {
         );
     }
 
-    /// Full graceful-shutdown orchestrator: discovery unregister →
-    /// grace period → engine drain → cleanup. Shared by every shutdown path —
-    /// pre-serve (mid-start signal) and the serve loop's signal arm.
+    /// The end of serving, shared by every shutdown path: withdraw the
+    /// endpoint from discovery, then run the stop sequence, or the loss
+    /// sequence if the connection reported its loss.
     async fn orchestrator_steps(&mut self, endpoint: &dynamo_runtime::component::Endpoint) {
         endpoint.drt().runtime().mark_shutting_down();
         if let Err(e) = endpoint.unregister_endpoint_instance().await {
@@ -1163,81 +791,48 @@ impl Worker {
         self.run_engine_shutdown_steps().await;
     }
 
-    /// Start the engine exactly once. `Worker::run` consumes `self`, so all
-    /// lifecycle transitions are single-threaded and do not need a mutex.
-    async fn start_engine(&mut self, worker_id: u64) -> Result<EngineConfig, DynamoError> {
-        // `start_engine` is called once from `run_inner`, which consumes
-        // `self`. Hitting any other state is a programmer error worth
-        // panicking over in release as well as debug builds.
-        assert_eq!(
-            self.state,
-            LifecycleState::Init,
-            "start_engine called in unexpected state {:?}",
-            self.state
-        );
-        match self.engine.start(worker_id).await {
-            Ok(cfg) => {
-                self.state = LifecycleState::Running;
-                Ok(cfg)
-            }
-            Err(e) => {
-                // Engine.cleanup() still owed: start() may have built up
-                // partial state (inner LLM, sockets, background tasks)
-                // before raising, and the contract requires cleanup to be
-                // safe against that. cleanup_once() picks up StartFailed.
-                self.state = LifecycleState::StartFailed;
-                Err(e)
-            }
-        }
-    }
-
-    /// Idempotent cleanup.
+    /// Close the connection one time. `close` of the hosted connection fires
+    /// the calls token, then runs `close` of the plugin under its time limit.
     async fn cleanup_once(&mut self) {
-        match self.state {
-            LifecycleState::Init | LifecycleState::Stopped => {
-                // Pre-start shutdown, or cleanup already ran. Nothing
-                // engine-side to do — `engine.start()` either never ran
-                // or its allocations have already been released.
-                self.state = LifecycleState::Stopped;
-                return;
-            }
-            LifecycleState::Running | LifecycleState::StartFailed => {}
+        if self.state == LifecycleState::Closed {
+            return;
         }
         let cleanup_start = std::time::Instant::now();
-        self.engine_cleanup.cancel();
-        match self.engine.cleanup().await {
-            Ok(()) => tracing::info!("Engine cleanup complete"),
-            Err(e) => tracing::error!(error = %e, "engine cleanup failed"),
+        match self.connection.close().await {
+            CloseOutcome::Closed => tracing::info!("Engine connection closed"),
+            CloseOutcome::NotEnded => {
+                tracing::error!("close of the engine connection did not end")
+            }
         }
         let cleanup_elapsed = cleanup_start.elapsed().as_secs_f64();
-        // Record cleanup latency on dynamo_component_cleanup_time_seconds.
+        // Record the close latency on dynamo_component_cleanup_time_seconds.
         // The gauge is operator-useful when scraped in the brief window
-        // between cleanup-complete and pod-terminate.
+        // between close-complete and pod-terminate.
         if let Some(lifecycle) = self.lifecycle.as_ref() {
             lifecycle.observe_cleanup_time(cleanup_elapsed);
         }
-        // Drop publisher handles AFTER engine.cleanup so the engine's last snapshot writes
+        // Drop publisher handles AFTER the close so the engine's last KV events
         // complete. The worker completion publisher follows the serving endpoint's process-local
         // lifetime; its channel closes naturally when the adapter and any request clones drop.
         self.publishers = None;
-        // Mark stopped even on failure so a follow-up call no-ops. Cleanup may
-        // tear down process groups that cannot safely be destroyed twice.
-        self.state = LifecycleState::Stopped;
+        // Mark closed even when `close` did not end, so a follow-up call no-ops.
+        self.state = LifecycleState::Closed;
     }
 
-    /// Drive the serve loop and the shutdown orchestrator. Returns when
-    /// either the serve loop exits or `shutdown` is cancelled.
+    /// Register the model, serve the endpoint, and run the shutdown
+    /// orchestrator. Returns when either the serve loop exits or `shutdown`
+    /// is cancelled.
     async fn serve_with_orchestrator(
         &mut self,
-        engine_config: &EngineConfig,
         endpoint: dynamo_runtime::component::Endpoint,
         shutdown: CancellationToken,
     ) -> Result<(), DynamoError> {
-        let model_type = resolve_model_type(&self.config)?;
-        let (worker_type, needs) = resolve_worker_type_and_needs(&self.config);
-        let rl_config = if self.config.enable_rl {
+        let config = self.description.worker.clone();
+        let model_type = resolve_model_type(&config)?;
+        let (worker_type, needs) = resolve_worker_type_and_needs(&config);
+        let rl_config = if config.enable_rl {
             Some(
-                crate::rl::prepare_endpoint(&endpoint, self.config.rl_metadata.clone()).map_err(
+                crate::rl::prepare_endpoint(&endpoint, config.rl_metadata.clone()).map_err(
                     |error| {
                         err(
                             ErrorType::Backend(BackendError::InvalidArgument),
@@ -1249,37 +844,20 @@ impl Worker {
         } else {
             None
         };
-        let mut local_model = build_local_model(
-            &self.config,
-            engine_config,
-            self.engine.is_raw(),
-            self.engine.tensor_model_config(),
-        )
-        .await?;
+        let mut local_model = build_local_model(&self.description).await?;
         tracing::debug!("local model built");
 
-        // An LLM engine admits its network requests through this worker's
-        // gate. Create it before the engine receives its endpoint or the model
-        // is published, so an invalid admission configuration fails startup
-        // with nothing published; the ingress below gets the same gate.
-        if let EngineKind::Llm(_) = &self.engine {
-            self.admission_gate.get_or_create(endpoint.component())?;
-        }
-
-        // Hand the engine its serving endpoint before registering the model
-        // with discovery. on_endpoint_ready is a fatal handoff: doing it first
-        // means a failure leaves nothing published, so there is no stale
-        // discovery entry to reclaim. Engines that publish their own discovery
-        // records stash the endpoint here, and this
-        // still runs before `register_engine_controls`, so `/engine/*` cannot
-        // fire before the engine has the endpoint.
-        self.engine.on_endpoint_ready(endpoint.clone()).await?;
+        // The worker admits its network requests through this gate. Create it
+        // before the model is published, so an invalid admission configuration
+        // fails startup with nothing published; the ingress below gets the
+        // same gate.
+        self.admission_gate.get_or_create(endpoint.component())?;
 
         local_model
             .attach(
                 &endpoint,
                 model_type,
-                self.config.model_input,
+                config.model_input,
                 None,
                 Some(worker_type),
                 needs,
@@ -1293,93 +871,72 @@ impl Worker {
             })?;
         tracing::debug!("model registered with discovery");
 
-        self.register_engine_controls(&endpoint).await?;
-        self.register_engine_updates(&endpoint).await?;
         self.register_model_taint_update_route(&endpoint);
 
-        let served = resolve_served_name(&self.config, engine_config)
-            .unwrap_or_else(|| engine_config.model.clone());
         tracing::info!(
             "Serving {} on {}.{}.{}",
-            served,
-            self.config.namespace,
-            self.config.component,
-            self.config.endpoint
+            self.description
+                .served_name()
+                .unwrap_or(&self.description.model),
+            config.namespace,
+            config.component,
+            config.endpoint
         );
 
-        // Build the request adapter and a JSON-shaped health-check probe
-        // engine for the worker's modality. The token pipeline
-        // (`EngineAdapter`) needs a `JsonProbeAdapter` wrapper to expose a
-        // `serde_json::Value` probe surface; the raw pipeline
-        // (`RawEngineAdapter`) is already JSON-shaped, so it serves as its
-        // own probe. The tuple annotation drives the trait-object coercions.
-        let (ingress, probe_engine): (
-            Arc<dyn dynamo_runtime::pipeline::network::PushWorkHandler>,
-            dynamo_runtime::local_endpoint_registry::LocalAsyncEngine,
-        ) = match &self.engine {
-            EngineKind::Llm(engine) => {
-                let mut engine_adapter =
-                    EngineAdapter::new(engine.clone(), self.config.disaggregation_mode)
-                        .with_engine_cleanup(self.engine_cleanup.clone());
-                if let Some(source) = self
-                    .publishers
-                    .as_ref()
-                    .and_then(PublisherHandles::first_token_source)
-                {
-                    engine_adapter = engine_adapter.with_first_token_source(source);
-                }
-                let engine_adapter = Arc::new(engine_adapter);
-                let lifecycle_role = match self.config.disaggregation_mode {
-                    DisaggregationMode::Prefill => LifecycleOperationRole::Prefill,
-                    DisaggregationMode::Decode => LifecycleOperationRole::Decode,
-                    DisaggregationMode::Encode => LifecycleOperationRole::Encode,
-                    DisaggregationMode::Aggregated => LifecycleOperationRole::Worker,
-                };
-                // Network requests are admitted through this worker's gate
-                // before they reach the engine, sized by the model card it
-                // registered above; the local health-check probe below calls
-                // the adapter directly, outside admission.
-                let admission_gate = self.admission_gate.get()?;
-                admission_gate.record_model_card(local_model.card());
-                let admitted_engine = if self.config.disaggregation_mode.is_encode() {
-                    AdmissionEngine::new_with_cleanup(admission_gate, engine_adapter.clone(), {
-                        let engine = engine.clone();
-                        move |request| {
-                            request.is_encoder_result_release()
-                                && engine.is_cleanup_request(request)
-                        }
-                    })
-                } else {
-                    AdmissionEngine::new(admission_gate, engine_adapter.clone())
-                };
-                let ingress =
-                    Ingress::for_engine_with_lifecycle_role(admitted_engine, lifecycle_role)
-                        .map_err(|e| {
-                            err(
-                                ErrorType::Backend(BackendError::Unknown),
-                                format!("ingress: {e}"),
-                            )
-                        })?;
-                let probe = Arc::new(crate::adapter::JsonProbeAdapter::new(engine_adapter));
-                (ingress, probe)
-            }
-            EngineKind::Raw(engine) => {
-                let raw_adapter = Arc::new(RawEngineAdapter::new(engine.clone()));
-                let ingress = Ingress::for_engine(raw_adapter.clone()).map_err(|e| {
-                    err(
-                        ErrorType::Backend(BackendError::Unknown),
-                        format!("ingress: {e}"),
-                    )
-                })?;
-                (ingress, raw_adapter)
-            }
-            EngineKind::Action(_) => return Err(action_engine_in_worker()),
+        // The call wrapper of the entry. It ends each open call when the calls
+        // token of the connection fires.
+        let role = self.description.role();
+        let takes_release = self.description.release == ReleaseRule::EncoderResult;
+        let mut engine_adapter = EngineAdapter::new(self.serving.clone(), role)
+            .with_release_requests(takes_release)
+            .with_calls_token(self.connection.calls_token());
+        if let Some(source) = self
+            .publishers
+            .as_ref()
+            .and_then(PublisherHandles::first_token_source)
+        {
+            engine_adapter = engine_adapter.with_first_token_source(source);
+        }
+        let engine_adapter = Arc::new(engine_adapter);
+        let lifecycle_role = match role {
+            DisaggregationMode::Prefill => LifecycleOperationRole::Prefill,
+            DisaggregationMode::Decode => LifecycleOperationRole::Decode,
+            DisaggregationMode::Encode => LifecycleOperationRole::Encode,
+            DisaggregationMode::Aggregated => LifecycleOperationRole::Worker,
         };
+        // Network requests are admitted through this worker's gate
+        // before they reach the engine, sized by the model card it
+        // registered above; the local health-check probe below calls
+        // the adapter directly, outside admission.
+        let admission_gate = self.admission_gate.get()?;
+        admission_gate.record_model_card(local_model.card());
+        let admitted_engine = if takes_release {
+            // A release request of the entry passes a full gate: it frees what
+            // an earlier call holds.
+            AdmissionEngine::new_with_cleanup(
+                admission_gate,
+                engine_adapter.clone(),
+                PreprocessedRequest::is_encoder_result_release,
+            )
+        } else {
+            AdmissionEngine::new(admission_gate, engine_adapter.clone())
+        };
+        let ingress = Ingress::for_engine_with_lifecycle_role(admitted_engine, lifecycle_role)
+            .map_err(|e| {
+                err(
+                    ErrorType::Backend(BackendError::Unknown),
+                    format!("ingress: {e}"),
+                )
+            })?;
+        // The canary sends JSON; this wrapper gives the token pipeline a JSON
+        // surface for it.
+        let probe_engine: dynamo_runtime::local_endpoint_registry::LocalAsyncEngine =
+            Arc::new(JsonProbeAdapter::new(engine_adapter));
 
-        let metrics_labels = if self.config.metrics_labels.is_empty() {
+        let metrics_labels = if config.metrics_labels.is_empty() {
             None
         } else {
-            Some(self.config.metrics_labels.clone())
+            Some(config.metrics_labels.clone())
         };
 
         // Hold a registration with the DRT's graceful-shutdown tracker for
@@ -1387,31 +944,14 @@ impl Worker {
         // initiated externally, its Phase 2 wait will block on this guard
         // (in addition to the endpoint's own registration), so Phase 3
         // (NATS/etcd teardown) doesn't fire until our `orchestrator_steps`
-        // — discovery unregister, grace period, drain, cleanup — finishes.
+        // — discovery unregister, grace period, drain, close — finishes.
         let _orchestrator_registration = endpoint.drt().register_graceful_task();
 
-        // Precedence: WorkerConfig (Python argparse plumbs CLI/env here) >
-        // DYN_HEALTH_CHECK_PAYLOAD env (backstop for Rust-only engines) >
-        // engine default. Every override path stamps the `_HEALTH_CHECK`
-        // marker so engines can branch on `is_probe(request)` regardless of
-        // where the payload came from.
-        let probe = match std::mem::take(&mut self.config.health_check_payload)
-            .or_else(load_health_check_payload_from_env)
-        {
-            Some(p) => stamp_canary_marker(p),
-            None => self
-                .engine
-                .health_check_payload()
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(
-                        error = %e,
-                        "engine.health_check_payload() failed; canary disabled for this endpoint",
-                    );
-                    None
-                })
-                .and_then(stamp_canary_marker),
-        };
+        // The operator sets the canary. Precedence: WorkerConfig (Python
+        // argparse plumbs CLI/env here) > DYN_HEALTH_CHECK_PAYLOAD env. Each
+        // one gets the `_HEALTH_CHECK` marker so an engine can branch on a
+        // probe. With neither, the endpoint has no canary.
+        let probe = operator_canary_payload(&config);
 
         let mut builder = endpoint
             .endpoint_builder()
@@ -1422,8 +962,8 @@ impl Worker {
             builder = builder.health_check_payload(payload);
             // The runtime's `HealthCheckManager` fires the canary by looking
             // up a `LocalAsyncEngine` for this endpoint name. Register the
-            // modality's JSON-shaped probe engine so the probe exercises the
-            // same `generate()` path as real traffic.
+            // JSON-shaped probe engine so the probe exercises the same call
+            // path as real traffic.
             builder = builder.register_local_engine(probe_engine).map_err(|e| {
                 err(
                     ErrorType::Backend(BackendError::Unknown),
@@ -1496,14 +1036,28 @@ impl Worker {
             None
         };
 
+        // The endpoint registered itself in discovery when it started: the
+        // runtime has no start without that. An entry that is not ready at
+        // the start gets no placement before its first true, so withdraw it
+        // here, before the worker says that it is ready. Its model card stays.
+        //
         // Opening the routes and registering the RL endpoint are both awaits, so
-        // a signal can land after the check above. Re-check before publishing a
-        // readiness that shutdown has already invalidated.
-        if shutdown.is_cancelled() {
+        // a signal can land after the check above, and the pass waits for
+        // discovery. A signal that is there, or that comes during the pass, ends
+        // the pass: the worker does not publish a readiness that shutdown has
+        // already invalidated, and it does not wait for discovery to answer.
+        let first_pass = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => None,
+            pass = reconcile_engine_readiness(
+                &endpoint,
+                &self.engine_route_lifecycle,
+                &self.engine_route_mutation,
+                &self.engine_route_shutdown,
+            ) => Some(pass),
+        };
+        let Some(first_pass) = first_pass else {
             self.begin_engine_route_shutdown().await;
-            // Engine routes have been open since `activate_engine_routes`, so a
-            // resume control may already have published readiness. Withdraw it
-            // here as the serve loop's own teardown does.
             set_worker_health(&endpoint, HealthStatus::NotReady);
             if let Some(rl_endpoint) = rl_endpoint
                 && let Err(error) = rl_endpoint.shutdown().await
@@ -1515,20 +1069,31 @@ impl Worker {
             }
             self.orchestrator_steps(&endpoint).await;
             return Ok(());
-        }
+        };
+        let is_placed = matches!(
+            first_pass,
+            Reconciled::Unchanged | Reconciled::Changed { registered: true }
+        );
 
         // First instant the worker is serviceable: every mandatory endpoint is
         // registered, the token is uncancelled, and engine routes are open. The
         // hold taken before registration is what kept the runtime from reporting
         // ready before this point; drop it here, because the write below
-        // publishes readiness through the very signal it suppresses.
+        // publishes readiness through the very signal it suppresses. An entry
+        // on hold is not ready: following its readiness writes `Ready` when it
+        // registers the endpoint.
         drop(readiness_hold);
-        set_worker_health(&endpoint, HealthStatus::Ready);
+        let health = if is_placed {
+            HealthStatus::Ready
+        } else {
+            HealthStatus::NotReady
+        };
+        set_worker_health(&endpoint, health);
 
-        // An engine that reports readiness leaves discovery while it takes no
-        // new requests and returns when it does; for an engine that reports
-        // none, following returns at once. The future is dropped when the
-        // select below ends, before shutdown takes the mutation lock.
+        // An entry that reports readiness leaves discovery while its engine
+        // takes no new requests and returns when it does; for an entry that
+        // reports none, following returns at once. The future is dropped when
+        // the select below ends, before shutdown takes the mutation lock.
         let following = {
             let endpoint = endpoint.clone();
             let lifecycle = self.engine_route_lifecycle.clone();
@@ -1548,7 +1113,7 @@ impl Worker {
             result = &mut serve_fut => {
                 match result {
                     // Endpoint exited cleanly (e.g. DRT primary token
-                    // cancelled it) — run the orchestrator so drain/cleanup
+                    // cancelled it) — run the orchestrator so drain/close
                     // don't race transport teardown.
                     Ok(()) => {
                         tracing::info!(
@@ -1556,7 +1121,7 @@ impl Worker {
                         );
                         Ok(())
                     }
-                    // Serve errored; cleanup_once in run() is the safety net.
+                    // Serve errored; cleanup_once in run_with_drt is the safety net.
                     Err(e) => {
                         Err(err(
                             ErrorType::Backend(BackendError::Unknown),
@@ -1572,9 +1137,10 @@ impl Worker {
             () = following => unreachable!("following engine readiness never completes"),
         };
 
-        // Cancel accepted Rust route futures, wait for their shared lifecycle
-        // guards and any discovery-mutation critical section, then close the
-        // routes. No resume callback can re-register after the final unregister.
+        // Cancel accepted route futures and discovery changes, wait for their
+        // shared lifecycle guards and any discovery-mutation critical section,
+        // then close the routes. No readiness pass can re-register after the
+        // final unregister.
         self.begin_engine_route_shutdown().await;
 
         // Symmetric with the ready write: stop advertising ready before the
@@ -1591,17 +1157,21 @@ impl Worker {
         serve_result
     }
 
-    /// Engine-facing shutdown sequence: grace period sleep → drain loop on
-    /// `engine.is_quiescent()` → `cleanup_once()`. Each engine step swallows
-    /// non-fatal failures so a misbehaving engine can't block the worker
-    /// from exiting.
+    /// What follows the withdraw, with the configured grace period: the loss
+    /// sequence if the connection reported its loss, the stop sequence
+    /// otherwise.
     async fn run_engine_shutdown_steps(&mut self) {
-        self.run_engine_shutdown_steps_with_grace(grace_period_secs())
-            .await
+        let grace = grace_period_secs();
+        if self.engine_lost.is_cancelled() {
+            self.run_engine_loss_steps_with_grace(grace).await
+        } else {
+            self.run_engine_shutdown_steps_with_grace(grace).await
+        }
     }
 
-    /// Same as [`run_engine_shutdown_steps`] but with an explicit grace
-    /// period. Lets unit tests assert on call ordering without setting
+    /// The stop sequence after the withdraw: grace period sleep → prefill
+    /// drain wait → `cleanup_once()`. The grace period is explicit so that
+    /// unit tests can assert on the order without setting
     /// `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS` (which is process-global
     /// and would race other parallel tests).
     async fn run_engine_shutdown_steps_with_grace(&mut self, grace: f64) {
@@ -1611,7 +1181,7 @@ impl Worker {
         }
 
         let drain_start = std::time::Instant::now();
-        self.drain_until_idle_or_deadline().await;
+        self.wait_for_prefill_drain().await;
         let drain_elapsed = drain_start.elapsed().as_secs_f64();
         if let Some(lifecycle) = self.lifecycle.as_ref() {
             lifecycle.observe_drain_time(drain_elapsed);
@@ -1620,67 +1190,39 @@ impl Worker {
         self.cleanup_once().await;
     }
 
-    /// Hold a prefill worker open until its KV transfers finish, so cleanup
-    /// doesn't free GPU memory a decode peer is still pulling.
+    /// The loss sequence after the withdraw: fire the calls token → grace
+    /// period sleep → `cleanup_once()`. The engine is gone, so its open calls
+    /// end at once and no drain is waited for. The grace period still lets
+    /// in-flight router decisions complete before the process exits.
+    async fn run_engine_loss_steps_with_grace(&mut self, grace: f64) {
+        self.connection.calls_token().cancel();
+        if grace > 0.0 {
+            tracing::info!("Grace period {:.2}s before close", grace);
+            tokio::time::sleep(Duration::from_secs_f64(grace)).await;
+        }
+        self.cleanup_once().await;
+    }
+
+    /// Hold a prefill worker open for its drain budget, so the close doesn't
+    /// free GPU memory a decode peer is still pulling.
     ///
-    /// Prefill-only: aggregated/decode workers return immediately. Otherwise
-    /// poll [`is_quiescent`](LLMEngine::is_quiescent) every
-    /// `DRAIN_POLL_INTERVAL_S`, exiting on `Some(true)` or when the budget
-    /// expires. Budget = `DYN_PREFILL_DRAIN_TIMEOUT_S` capped at
+    /// Prefill-only: aggregated/decode workers return immediately. An entry
+    /// does not report when its KV transfers are done, so the wait is the
+    /// whole budget: `DYN_PREFILL_DRAIN_TIMEOUT_S` capped at
     /// `graceful_shutdown_timeout - CLEANUP_RESERVE_S`.
-    async fn drain_until_idle_or_deadline(&self) {
-        if !self.config.disaggregation_mode.is_prefill() {
+    async fn wait_for_prefill_drain(&self) {
+        if !self.description.role().is_prefill() {
             return;
         }
         let configured = drain_timeout_secs();
         let cap = (graceful_shutdown_timeout().as_secs_f64() - CLEANUP_RESERVE_S).max(0.0);
         let budget = configured.min(cap);
-        let deadline = std::time::Instant::now() + Duration::from_secs_f64(budget);
-        let start = std::time::Instant::now();
-        let mut last_heartbeat = start;
-        let mut announced = false;
-        loop {
-            match self.engine.is_quiescent().await {
-                // Quiescent: in-flight transfers done, safe to exit drain.
-                Ok(Some(true)) => {
-                    if announced {
-                        tracing::info!(
-                            "drain: exited (quiescent, elapsed={:.1}s)",
-                            start.elapsed().as_secs_f64()
-                        );
-                    }
-                    return;
-                }
-                // Busy (Some(false)) or no introspection (None): keep polling.
-                Ok(Some(false)) | Ok(None) => {}
-                Err(e) => {
-                    tracing::debug!(error = %e, "is_quiescent raised; treating as not quiescent")
-                }
-            }
-            if !announced {
-                // First non-quiescent poll: announce once that we're waiting.
-                tracing::info!(
-                    "drain: waiting for prefill to quiesce; polling is_quiescent (timeout={:.1}s)",
-                    budget
-                );
-                announced = true;
-            }
-            if std::time::Instant::now() >= deadline {
-                tracing::warn!(
-                    "drain: timed out at {:.1}s; proceeding with cleanup",
-                    start.elapsed().as_secs_f64()
-                );
-                return;
-            }
-            if last_heartbeat.elapsed().as_secs_f64() >= DRAIN_HEARTBEAT_INTERVAL_S {
-                tracing::info!(
-                    "drain: heartbeat (elapsed={:.1}s)",
-                    start.elapsed().as_secs_f64()
-                );
-                last_heartbeat = std::time::Instant::now();
-            }
-            tokio::time::sleep(Duration::from_secs_f64(DRAIN_POLL_INTERVAL_S)).await;
-        }
+        tracing::info!(
+            "drain: waiting {:.1}s for the KV transfers of prefill",
+            budget
+        );
+        tokio::time::sleep(Duration::from_secs_f64(budget)).await;
+        tracing::info!("drain: done; closing the connection");
     }
 }
 
@@ -1776,8 +1318,8 @@ fn graceful_shutdown_timeout_secs(value: Option<&str>, default: u64) -> u64 {
 /// timeout and the grace-period sleep that precedes them.
 ///
 /// The grace sleep is a fixed wait (not a hang risk), so reserving its
-/// duration on top of `timeout` ensures the drain loop and
-/// `engine.cleanup()` always get the full timeout budget regardless of
+/// duration on top of `timeout` ensures the drain wait and the close of
+/// the connection always get the full timeout budget regardless of
 /// how the operator configures the grace period. Without this reserve,
 /// a grace period equal to the timeout (the debug default — both 5s)
 /// consumes the whole budget and the deadline expires before drain or
@@ -1794,8 +1336,8 @@ fn shutdown_deadline(timeout: Duration, grace_secs: f64) -> Duration {
 /// Validate that `value` is a JSON object and stamp the canary marker on
 /// it. Returns `None` for non-object payloads (logs a warning) so the
 /// canary stays disabled rather than being registered with an invalid
-/// shape. Operator overrides reach the engine's `generate()` with the
-/// marker set so `is_probe(request)` detects them.
+/// shape. The payload reaches the engine with the marker set, so the engine
+/// can tell a probe from a request.
 fn stamp_canary_marker(mut value: serde_json::Value) -> Option<serde_json::Value> {
     let Some(obj) = value.as_object_mut() else {
         tracing::warn!(
@@ -1811,9 +1353,28 @@ fn stamp_canary_marker(mut value: serde_json::Value) -> Option<serde_json::Value
     Some(value)
 }
 
+/// The canary payload of the operator for a worker with these settings, with
+/// the canary marker: the payload of the worker settings, or the one of
+/// `DYN_HEALTH_CHECK_PAYLOAD` if the settings have none. `None` if the
+/// operator set no payload, or one that is not a JSON object.
+fn operator_canary_payload(config: &WorkerConfig) -> Option<serde_json::Value> {
+    config
+        .health_check_payload
+        .clone()
+        .or_else(load_health_check_payload_from_env)
+        .and_then(stamp_canary_marker)
+}
+
+/// True if the runtime sends the canary of the operator to a worker with
+/// these settings: its health check is on (`DYN_HEALTH_CHECK_ENABLED`), and
+/// the operator set a canary payload.
+pub(crate) fn operator_canary_runs(drt: &DistributedRuntime, config: &WorkerConfig) -> bool {
+    drt.system_health().lock().health_check_enabled() && operator_canary_payload(config).is_some()
+}
+
 /// Read `DYN_HEALTH_CHECK_PAYLOAD` (JSON object or `@/path/to/file.json`).
 /// Returns `None` when the env is unset or the value is invalid; an invalid
-/// value logs a warning so it can't silently disable the engine default.
+/// value logs a warning so it can't silently disable the canary.
 fn load_health_check_payload_from_env() -> Option<serde_json::Value> {
     let raw = std::env::var(HEALTH_CHECK_PAYLOAD_ENV).ok();
     load_health_check_payload(raw.as_deref())
@@ -1871,52 +1432,7 @@ fn grace_period_secs_from(value: Option<&str>) -> f64 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EngineControlPolicy {
-    Direct,
-    UnregisterBefore,
-    RegisterAfter,
-}
-
-fn engine_control_policy(control: &str) -> EngineControlPolicy {
-    // This policy only governs discovery (un)registration ordering. Draining
-    // in-flight work before memory is freed is delegated to each backend's
-    // pause controller. The UnregisterBefore step here is an additional guard
-    // that stops new routing, not the drain itself.
-    match control {
-        // Pause controls make the engine unsafe for new requests, so remove
-        // the endpoint before they mutate engine state. Resume controls make
-        // the engine serving-safe again, so advertise it only after success.
-        "pause_generation" | "sleep" | "release_memory_occupation" => {
-            EngineControlPolicy::UnregisterBefore
-        }
-        "resume_generation" | "wake_up" | "resume_memory_occupation" => {
-            EngineControlPolicy::RegisterAfter
-        }
-        _ => EngineControlPolicy::Direct,
-    }
-}
-
-fn control_response_is_error(value: &serde_json::Value) -> bool {
-    value
-        .get("status")
-        .and_then(|v| v.as_str())
-        .is_some_and(|status| status.eq_ignore_ascii_case("error"))
-        || value
-            .get("success")
-            .and_then(|v| v.as_bool())
-            .is_some_and(|success| !success)
-}
-
-fn control_response_allows_registration(value: &serde_json::Value) -> bool {
-    !control_response_is_error(value)
-        && !value
-            .get("is_sleeping")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-}
-
-fn control_error_response(message: impl Into<String>) -> serde_json::Value {
+fn route_error_response(message: impl Into<String>) -> serde_json::Value {
     serde_json::json!({"status": "error", "message": message.into()})
 }
 
@@ -1926,7 +1442,7 @@ fn engine_route_lifecycle_error(lifecycle: EngineRouteLifecycle) -> serde_json::
         EngineRouteLifecycle::Running => "running",
         EngineRouteLifecycle::ShuttingDown => "shutting down",
     };
-    control_error_response(format!(
+    route_error_response(format!(
         "engine administrative routes are unavailable while the worker is {state}"
     ))
 }
@@ -1958,26 +1474,6 @@ async fn acquire_engine_route_guard(
         Err(response)
     } else {
         Ok(lifecycle)
-    }
-}
-
-fn control_request_body_error(body: &serde_json::Value) -> Option<serde_json::Value> {
-    if body.is_object() {
-        None
-    } else {
-        Some(control_error_response(
-            "engine control request body must be a JSON object",
-        ))
-    }
-}
-
-fn update_request_body_error(body: &serde_json::Value) -> Option<serde_json::Value> {
-    if body.is_object() {
-        None
-    } else {
-        Some(control_error_response(
-            "engine update request body must be a JSON object",
-        ))
     }
 }
 
@@ -2038,275 +1534,6 @@ fn model_taint_update_callback(
     })
 }
 
-fn engine_control_callback(control_name: String, engine: EngineKind) -> EngineRouteCallback {
-    Arc::new(move |body| {
-        let engine = engine.clone();
-        let control_name = control_name.clone();
-        Box::pin(async move {
-            engine
-                .engine_control(control_name, body)
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))
-        })
-    })
-}
-
-fn engine_update_callback(
-    update_name: String,
-    engine: EngineKind,
-    route_lifecycle: Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
-    route_shutdown: CancellationToken,
-) -> EngineRouteCallback {
-    Arc::new(move |body| {
-        let engine = engine.clone();
-        let update_name = update_name.clone();
-        let route_lifecycle = route_lifecycle.clone();
-        let route_shutdown = route_shutdown.clone();
-        Box::pin(async move {
-            if let Some(response) = update_request_body_error(&body) {
-                return Ok(response);
-            }
-            let _lifecycle =
-                match acquire_engine_route_guard(route_lifecycle, &route_shutdown).await {
-                    Ok(lifecycle) => lifecycle,
-                    Err(response) => return Ok(response),
-                };
-            tokio::select! {
-                biased;
-                _ = route_shutdown.cancelled() => {
-                    Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown))
-                }
-                result = engine.engine_update(update_name, body) => {
-                    result.map_err(|e| anyhow::anyhow!(e.to_string()))
-                }
-            }
-        })
-    })
-}
-
-fn wrap_engine_control_callback(
-    control_name: String,
-    callback: EngineRouteCallback,
-    engine: EngineKind,
-    endpoint: dynamo_runtime::component::Endpoint,
-    route_lifecycle: Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
-    route_mutation: Arc<tokio::sync::Mutex<Withdrawal>>,
-    route_shutdown: CancellationToken,
-) -> EngineRouteCallback {
-    let policy = engine_control_policy(&control_name);
-    Arc::new(move |body| {
-        let callback = callback.clone();
-        let engine = engine.clone();
-        let endpoint = endpoint.clone();
-        let control_name = control_name.clone();
-        let route_lifecycle = route_lifecycle.clone();
-        let route_mutation = route_mutation.clone();
-        let route_shutdown = route_shutdown.clone();
-        Box::pin(async move {
-            if let Some(response) = control_request_body_error(&body) {
-                return Ok(response);
-            }
-            if let Err(error) = engine.validate_engine_control(&control_name, &body) {
-                return Ok(control_error_response(error.to_string()));
-            }
-
-            match policy {
-                EngineControlPolicy::Direct => {
-                    let _lifecycle =
-                        match acquire_engine_route_guard(route_lifecycle, &route_shutdown).await {
-                            Ok(lifecycle) => lifecycle,
-                            Err(response) => return Ok(response),
-                        };
-                    tokio::select! {
-                        biased;
-                        _ = route_shutdown.cancelled() => {
-                            Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown))
-                        }
-                        result = callback(body) => result,
-                    }
-                }
-                EngineControlPolicy::UnregisterBefore => {
-                    let mut withdrawal = tokio::select! {
-                        biased;
-                        _ = route_shutdown.cancelled() => {
-                            return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
-                        }
-                        mutation = route_mutation.lock() => mutation,
-                    };
-                    let _lifecycle =
-                        match acquire_engine_route_guard(route_lifecycle, &route_shutdown).await {
-                            Ok(lifecycle) => lifecycle,
-                            Err(response) => return Ok(response),
-                        };
-                    // Withdraw before the engine call. An endpoint already out
-                    // of discovery (an earlier pause, or the engine's
-                    // readiness) needs no call. The hold is recorded only once
-                    // discovery matches, so a pause that fails, or is dropped
-                    // because its client went away, leaves no hold behind.
-                    match reconcile_discovery(
-                        &mut withdrawal,
-                        ReconcileFor::Pause,
-                        &endpoint,
-                        &route_shutdown,
-                    )
-                    .await
-                    {
-                        Reconciled::Unchanged | Reconciled::Changed { .. } => {}
-                        Reconciled::Failed { error, .. } => {
-                            return Ok(control_error_response(format!(
-                                "failed to unregister endpoint before /engine/control/{control_name}: {error}"
-                            )));
-                        }
-                        Reconciled::ShuttingDown => {
-                            return Ok(engine_route_lifecycle_error(
-                                EngineRouteLifecycle::ShuttingDown,
-                            ));
-                        }
-                    }
-                    withdrawal.by_control = true;
-                    // Out of discovery, so no longer routable. Whether the
-                    // control itself then succeeds or fails, the endpoint is
-                    // left unregistered until a resume control returns it.
-                    set_worker_health(&endpoint, HealthStatus::NotReady);
-
-                    let callback_result = tokio::select! {
-                        biased;
-                        _ = route_shutdown.cancelled() => {
-                            return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
-                        }
-                        result = callback(body) => result,
-                    };
-                    match callback_result {
-                        Ok(response) => {
-                            if control_response_is_error(&response) {
-                                tracing::warn!(
-                                    control = %control_name,
-                                    "engine control returned an error after endpoint unregister; leaving endpoint unregistered"
-                                );
-                            }
-                            Ok(response)
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                control = %control_name,
-                                error = %e,
-                                "engine control callback failed after endpoint unregister; leaving endpoint unregistered"
-                            );
-                            Err(e)
-                        }
-                    }
-                }
-                EngineControlPolicy::RegisterAfter => {
-                    let mut withdrawal = tokio::select! {
-                        biased;
-                        _ = route_shutdown.cancelled() => {
-                            return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
-                        }
-                        mutation = route_mutation.lock() => mutation,
-                    };
-                    let _lifecycle =
-                        match acquire_engine_route_guard(route_lifecycle, &route_shutdown).await {
-                            Ok(lifecycle) => lifecycle,
-                            Err(response) => return Ok(response),
-                        };
-                    let response = tokio::select! {
-                        biased;
-                        _ = route_shutdown.cancelled() => {
-                            return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
-                        }
-                        result = callback(body) => result?,
-                    };
-                    if !control_response_allows_registration(&response) {
-                        if !control_response_is_error(&response) {
-                            tracing::info!(
-                                control = %control_name,
-                                "engine control completed but the engine is not serving-ready; leaving endpoint unregistered"
-                            );
-                        }
-                        return Ok(response);
-                    }
-                    // The engine call succeeded and allows registration, so
-                    // this control's hold is over, whatever discovery does
-                    // next. Clearing it before the discovery call lets the
-                    // follower register the endpoint if that call fails or
-                    // this control is dropped.
-                    withdrawal.by_control = false;
-                    // Registers only if the engine's live readiness says it
-                    // takes new requests. vLLM answers a resume before its
-                    // readiness turns SERVING again; following readiness
-                    // registers the endpoint then.
-                    match reconcile_discovery(
-                        &mut withdrawal,
-                        ReconcileFor::Resume,
-                        &endpoint,
-                        &route_shutdown,
-                    )
-                    .await
-                    {
-                        Reconciled::Changed { registered: true } => Ok(response),
-                        Reconciled::Unchanged | Reconciled::Changed { registered: false } => {
-                            tracing::debug!(
-                                control = %control_name,
-                                "registration deferred until the engine reports readiness"
-                            );
-                            Ok(response)
-                        }
-                        Reconciled::Failed {
-                            register: true,
-                            error,
-                        } => {
-                            // The engine is serving-safe but absent from
-                            // discovery. An engine that reports readiness has
-                            // its follower retry at once. Retrying the control
-                            // also re-registers without repeating the wake or
-                            // resume work (the controller short-circuits
-                            // "already awake/resumed").
-                            Ok(control_error_response(format!(
-                                "engine resumed but re-registration failed after /engine/control/{control_name}: {error}; retry /engine/control/{control_name} to rejoin discovery"
-                            )))
-                        }
-                        Reconciled::Failed {
-                            register: false,
-                            error,
-                        } => {
-                            // Readiness turned false before the follower
-                            // withdrew the endpoint, and withdrawing it here
-                            // failed. The control itself succeeded; the
-                            // follower retries at once.
-                            tracing::warn!(
-                                control = %control_name,
-                                %error,
-                                "could not withdraw an endpoint whose engine takes no new requests; following readiness retries"
-                            );
-                            Ok(response)
-                        }
-                        Reconciled::ShuttingDown => Ok(engine_route_lifecycle_error(
-                            EngineRouteLifecycle::ShuttingDown,
-                        )),
-                    }
-                }
-            }
-        })
-    })
-}
-
-/// Who asks [`reconcile_discovery`] for a change, which sets what discovery
-/// should hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReconcileFor {
-    /// Following readiness: [`Withdrawal::should_be_registered`].
-    Readiness,
-    /// A pause or sleep control, before its engine call: out of discovery.
-    /// The control records its hold only once discovery matches.
-    Pause,
-    /// A resume or wake control whose engine call cleared its hold:
-    /// [`Withdrawal::should_be_registered`]. An endpoint that belongs in
-    /// discovery is registered again even when it should already be there,
-    /// which repairs an entry that discovery lost; registering is
-    /// create-if-absent on every store.
-    Resume,
-}
-
 /// What one [`reconcile_discovery`] did.
 #[must_use]
 enum Reconciled {
@@ -2326,31 +1553,22 @@ enum Reconciled {
     ShuttingDown,
 }
 
-/// Make discovery hold what `why` asks for, with at most one register or
-/// unregister call, which shutdown cancels. The caller holds the discovery
-/// lock, so the decision reads the engine's live readiness and no other
+/// Make discovery hold what the readiness of the entry asks for, with at most
+/// one register or unregister call, which shutdown cancels. The caller holds
+/// the discovery lock, so the decision reads the live readiness and no other
 /// change runs meanwhile. Until the call succeeds, `is_registered` is
-/// unknown: a call can fail after it took effect, and a control's future is
-/// dropped mid-call when its HTTP client disconnects. So a control asks the
-/// readiness follower for a pass before it calls; that pass makes the call
-/// again if the control did not finish it.
+/// unknown: a call can fail after it took effect. The next reconcile then
+/// makes the call again.
 async fn reconcile_discovery(
     withdrawal: &mut Withdrawal,
-    why: ReconcileFor,
     endpoint: &dynamo_runtime::component::Endpoint,
     route_shutdown: &CancellationToken,
 ) -> Reconciled {
-    let register = why != ReconcileFor::Pause && withdrawal.should_be_registered();
-    let register_again = why == ReconcileFor::Resume && register;
-    if withdrawal.is_registered == Some(register) && !register_again {
+    let register = withdrawal.is_engine_ready();
+    if withdrawal.is_registered == Some(register) {
         return Reconciled::Unchanged;
     }
     withdrawal.is_registered = None;
-    if why != ReconcileFor::Readiness {
-        // Wakes the follower, or leaves it one permit; its pass waits for
-        // this lock.
-        withdrawal.retry.notify_one();
-    }
     #[cfg(test)]
     let gate = withdrawal.discovery_gate.clone();
     let change = async {
@@ -2390,26 +1608,23 @@ async fn reconcile_discovery(
     }
 }
 
-/// Keep discovery true to the engine's readiness while engine routes run:
+/// Keep discovery true to the readiness of the entry while engine routes run:
 /// withdraw the serving endpoint while the engine takes no new requests and
-/// register it again when it does, unless a pause or sleep control holds it
-/// out. Requests already accepted keep running. Every decision is made by
+/// register it again when it does. Requests already accepted keep running,
+/// and the model card stays. Every decision is made by
 /// [`reconcile_discovery`] under the discovery lock, on the live value. A
 /// call that failed, or whose outcome is unknown, is made again every
-/// [`READINESS_RETRY_INTERVAL`], or at once when a control asks. The first
-/// pass also sets worker health from what discovery holds, because a control
-/// may have changed discovery before the start-up health write. Returns once
-/// engine routes shut down, at once for an engine that reports no readiness,
-/// or when the engine drops its sender and the last call succeeded; a call
-/// that failed is retried first, with the last value in force. Discovery
-/// then stays as it is.
+/// [`READINESS_RETRY_INTERVAL`]. Returns once engine routes shut down, at
+/// once for an entry that reports no readiness, or when the engine drops its
+/// sender and the last call succeeded; a call that failed is retried first,
+/// with the last value in force. Discovery then stays as it is.
 async fn follow_engine_readiness(
     endpoint: &dynamo_runtime::component::Endpoint,
     route_lifecycle: &Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
     route_mutation: &tokio::sync::Mutex<Withdrawal>,
     route_shutdown: &CancellationToken,
 ) {
-    let (mut readiness, retry) = {
+    let mut readiness = {
         let withdrawal = tokio::select! {
             biased;
             _ = route_shutdown.cancelled() => return,
@@ -2418,10 +1633,9 @@ async fn follow_engine_readiness(
         let Some(readiness) = withdrawal.readiness.clone() else {
             return;
         };
-        (readiness, withdrawal.retry.clone())
+        readiness
     };
     tracing::info!("Following engine readiness");
-    let mut first_pass = true;
     // The engine dropped its sender: the last value stays in force.
     let mut sender_gone = false;
     loop {
@@ -2436,7 +1650,6 @@ async fn follow_engine_readiness(
             route_lifecycle,
             route_mutation,
             route_shutdown,
-            first_pass,
         )
         .await
         {
@@ -2444,7 +1657,6 @@ async fn follow_engine_readiness(
             Reconciled::Failed { .. } => true,
             Reconciled::Unchanged | Reconciled::Changed { .. } => false,
         };
-        first_pass = false;
         if sender_gone && !failed {
             // No value can change any more, and discovery matches the last
             // one: stop, and leave discovery as it is.
@@ -2464,7 +1676,6 @@ async fn follow_engine_readiness(
                         false
                     }
                 },
-                () = retry.notified() => true,
                 () = tokio::time::sleep(READINESS_RETRY_INTERVAL), if failed => true,
             };
             if pass {
@@ -2474,34 +1685,27 @@ async fn follow_engine_readiness(
     }
 }
 
-/// One pass of following engine readiness: reconcile discovery under the
-/// discovery lock, and log what changed. On the first pass, when nothing
-/// changes, it also sets worker health from what discovery holds.
+/// One pass of following the readiness of the entry: reconcile discovery
+/// under the discovery lock, and log what changed. The worker runs the first
+/// pass itself, before it says that it is ready.
 async fn reconcile_engine_readiness(
     endpoint: &dynamo_runtime::component::Endpoint,
     route_lifecycle: &Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
     route_mutation: &tokio::sync::Mutex<Withdrawal>,
     route_shutdown: &CancellationToken,
-    first_pass: bool,
 ) -> Reconciled {
     let mut withdrawal = tokio::select! {
         biased;
         _ = route_shutdown.cancelled() => return Reconciled::ShuttingDown,
         withdrawal = route_mutation.lock() => withdrawal,
     };
-    // Following starts only once the routes are open, so closed routes mean
+    // A pass runs only once the routes are open, so closed routes mean
     // shutdown began.
     let Ok(_lifecycle) = acquire_engine_route_guard(route_lifecycle.clone(), route_shutdown).await
     else {
         return Reconciled::ShuttingDown;
     };
-    let reconciled = reconcile_discovery(
-        &mut withdrawal,
-        ReconcileFor::Readiness,
-        endpoint,
-        route_shutdown,
-    )
-    .await;
+    let reconciled = reconcile_discovery(&mut withdrawal, endpoint, route_shutdown).await;
     match &reconciled {
         Reconciled::Changed { registered: true } => {
             tracing::info!("Engine takes new requests again; endpoint registered");
@@ -2518,21 +1722,7 @@ async fn reconcile_engine_readiness(
                 "Could not follow engine readiness in discovery; retrying"
             );
         }
-        Reconciled::Unchanged => {
-            // A control that ran between the routes opening and the start-up
-            // health write may have withdrawn the endpoint; that write then
-            // said Ready. Following starts after that write, so this one
-            // comes last.
-            if first_pass && let Some(registered) = withdrawal.is_registered {
-                let health = if registered {
-                    HealthStatus::Ready
-                } else {
-                    HealthStatus::NotReady
-                };
-                set_worker_health(endpoint, health);
-            }
-        }
-        Reconciled::ShuttingDown => {}
+        Reconciled::Unchanged | Reconciled::ShuttingDown => {}
     }
     reconciled
 }
@@ -2543,19 +1733,6 @@ fn err(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
         .error_type(error_type)
         .message(message)
         .build()
-}
-
-/// Resolve the public-facing served-model name.
-///
-/// Priority: `WorkerConfig.served_model_name` (operator CLI override) →
-/// `EngineConfig.served_model_name` (engine's preferred advertise-as name).
-/// Returns `None` if neither is set; callers fall back to
-/// `EngineConfig.model`.
-fn resolve_served_name(config: &WorkerConfig, engine_config: &EngineConfig) -> Option<String> {
-    config
-        .served_model_name
-        .clone()
-        .or_else(|| engine_config.served_model_name.clone())
 }
 
 /// Pick the `ModelType` to register with based on the worker's disaggregation
@@ -2666,7 +1843,7 @@ fn parse_endpoint_types(s: &str) -> Result<ModelType, DynamoError> {
             // The prefill role is declared via `worker_type` (driven by the
             // disaggregation mode), not as an endpoint type. Reject
             // "prefill" here — it never made sense as one.
-            // Raw media-generation modalities (served by a RawEngine).
+            // Media-generation modalities, for an entry with the JSON payload.
             "images" | "image" => ModelType::Images,
             "videos" | "video" => ModelType::Videos,
             "audios" | "audio" => ModelType::Audios,
@@ -2689,7 +1866,7 @@ fn parse_endpoint_types(s: &str) -> Result<ModelType, DynamoError> {
     Ok(out)
 }
 
-/// An [`LLMEngine`] takes tokens: `model_input` must be `Tokens`.
+/// A tokens entry takes tokens: `model_input` must be `Tokens`.
 pub(crate) fn validate_llm_model_input(model_input: ModelInput) -> Result<(), DynamoError> {
     if model_input == ModelInput::Tokens {
         return Ok(());
@@ -2704,57 +1881,28 @@ pub(crate) fn validate_llm_model_input(model_input: ModelInput) -> Result<(), Dy
     ))
 }
 
-/// Check `model_input` matches the engine modality: [`LLMEngine`] needs
-/// `Tokens`; [`RawEngine`] needs `Text`/`Tensor` (no tokenizer stage).
-fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<(), DynamoError> {
-    match engine {
-        EngineKind::Llm(_) => validate_llm_model_input(model_input),
-        EngineKind::Raw(_) => {
-            if model_input == ModelInput::Tokens {
-                Err(err(
-                    ErrorType::Backend(BackendError::InvalidArgument),
-                    "RawEngine (raw media pipeline) requires ModelInput::Text or ::Tensor; \
-                     got 'tokens'. Use an LLMEngine for the token pipeline."
-                        .to_string(),
-                ))
-            } else {
-                Ok(())
-            }
-        }
-        EngineKind::Action(_) => Err(action_engine_in_worker()),
-    }
-}
-
-fn action_engine_in_worker() -> DynamoError {
-    err(
-        ErrorType::Backend(BackendError::InvalidArgument),
-        "an ActionEngine is served in direct mode only, not by a Worker".to_string(),
-    )
-}
-
+/// Build the model card of an entry from its description: the served name
+/// ([`Description::served_name`]), the facts of the engine, and the worker
+/// settings in `description.worker`.
 pub(crate) async fn build_local_model(
-    config: &WorkerConfig,
-    engine_config: &EngineConfig,
-    name_only: bool,
-    tensor_model_config: Option<dynamo_model_card::tensor_model::TensorModelConfig>,
+    description: &Description,
 ) -> Result<LocalModel, DynamoError> {
-    let served_name = resolve_served_name(config, engine_config)
-        .or_else(|| Some(engine_config.model.clone()))
-        .filter(|s| !s.is_empty());
+    let config = &description.worker;
+    let served_name = description.served_name().map(str::to_string);
 
     // Use the same effective setting for publisher setup and model metadata.
     let enable_local_indexer = config.effective_enable_local_indexer();
 
-    // None for raw engines → all-`None` fields → no KV/DP/bootstrap hints.
-    let llm = engine_config.llm.clone().unwrap_or_default();
+    // No token facts → all-`None` fields → no KV/DP/bootstrap hints.
+    let tokens = description.tokens.clone().unwrap_or_default();
 
     // Publish the disaggregated bootstrap endpoint when the engine
-    // returned one. Only meaningful for prefill workers — decode/agg
+    // reported one. Only meaningful for prefill workers — decode/agg
     // engines leave both fields `None`. The frontend's `PrefillRouter`
     // reads this from `model_manager.prefill_worker_info(...)` to
     // take its optimised "Bootstrap path" (route decode concurrent with
     // prefill instead of waiting for prefill to drain).
-    let disaggregated_endpoint = match (&llm.bootstrap_host, llm.bootstrap_port) {
+    let disaggregated_endpoint = match (&tokens.bootstrap_host, tokens.bootstrap_port) {
         (Some(host), Some(port)) => {
             tracing::info!(
                 bootstrap_host = %host,
@@ -2769,7 +1917,7 @@ pub(crate) async fn build_local_model(
         _ => None,
     };
 
-    let mut runtime_data = engine_config.runtime_data.clone();
+    let mut runtime_data = description.runtime_data.clone();
     if config.route_to_encoder {
         runtime_data.insert(
             "encoder_result_handoff".to_string(),
@@ -2784,14 +1932,14 @@ pub(crate) async fn build_local_model(
     }
 
     let mut rt_cfg = ModelRuntimeConfig {
-        context_length: llm.context_length,
-        total_kv_blocks: llm.total_kv_blocks,
-        max_num_seqs: llm.max_num_seqs,
-        max_num_batched_tokens: llm.max_num_batched_tokens,
-        max_gpu_lora_count: llm.max_gpu_lora_count,
-        data_parallel_size: llm.data_parallel_size.unwrap_or(1),
-        data_parallel_start_rank: llm.data_parallel_start_rank.unwrap_or(0),
-        enable_eagle: llm.enable_eagle,
+        context_length: tokens.context_length,
+        total_kv_blocks: tokens.total_kv_blocks,
+        max_num_seqs: tokens.max_num_seqs,
+        max_num_batched_tokens: tokens.max_num_batched_tokens,
+        max_gpu_lora_count: tokens.max_gpu_lora_count,
+        data_parallel_size: tokens.data_parallel_size.unwrap_or(1),
+        data_parallel_start_rank: tokens.data_parallel_start_rank.unwrap_or(0),
+        enable_eagle: tokens.enable_eagle,
         tool_call_parser: config.tool_call_parser.clone(),
         reasoning_parser: config.reasoning_parser.clone(),
         exclude_tools_when_tool_choice_none: config.exclude_tools_when_tool_choice_none,
@@ -2808,19 +1956,16 @@ pub(crate) async fn build_local_model(
     let mut builder = LocalModelBuilder::default();
     builder
         .model_name(served_name)
-        .model_aliases(engine_config.model_aliases.clone())
-        .kv_cache_block_size(llm.kv_cache_block_size)
+        .model_aliases(description.model_aliases.clone())
+        .kv_cache_block_size(tokens.kv_cache_block_size)
         .custom_template_path(config.custom_jinja_template.clone())
         .media_decoder(config.media_decoder.clone())
         .media_fetcher(config.media_fetcher.clone())
-        .tensor_model_config(tensor_model_config)
         .runtime_config(rt_cfg);
 
-    // Resolve model_name to a local path. Empty string or a raw media engine
-    // (`name_only`) → name-only card (no tokenizer/template): raw models carry
-    // no LLM artifacts to fetch and load themselves (cf. the legacy
-    // diffusion path's `ModelDeploymentCard::with_name_only()`).
-    if !config.model_name.is_empty() && !name_only {
+    // Resolve model_name to a local path. An empty string gives a name-only
+    // card (no tokenizer/template).
+    if !config.model_name.is_empty() {
         let source = config.model_name.clone();
         let local_path = if std::fs::exists(&source).map_err(|e| {
             err(
@@ -2830,7 +1975,7 @@ pub(crate) async fn build_local_model(
         })? {
             PathBuf::from(&source)
         } else {
-            // Skip weights: the engine loaded them in start(); the card needs only metadata.
+            // Skip weights: the engine loaded them itself; the card needs only metadata.
             LocalModel::fetch(&source, true).await.map_err(|e| {
                 err(
                     ErrorType::Backend(BackendError::CannotConnect),
@@ -2853,6 +1998,10 @@ pub(crate) async fn build_local_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::{self, HostKind, TokenDescription};
+    use crate::host::accept::accept;
+    use crate::host::hosted::connect_with_limit;
+    use crate::testing::{FAKE_MODEL, FakeEntry, FakePlugin};
 
     #[test]
     fn model_taint_update_request_deserializes_and_deduplicates() {
@@ -2959,214 +2108,21 @@ mod tests {
         assert!(e.to_string().contains("bogus"));
     }
 
-    /// Minimal `RawEngine` for validation tests — never started/served.
-    struct ValidationRawMock;
-
-    #[async_trait]
-    impl RawEngine for ValidationRawMock {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            unreachable!("not used in validation tests")
-        }
-        async fn generate(
-            &self,
-            _request: serde_json::Value,
-            _ctx: crate::engine::GenerateContext,
-        ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
-        {
-            unreachable!("not used in validation tests")
-        }
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
-        }
-    }
-
-    /// Minimal `ActionEngine` for validation tests — never started/served.
-    struct ValidationActionMock;
-
-    #[async_trait]
-    impl ActionEngine for ValidationActionMock {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            unreachable!("not used in validation tests")
-        }
-        async fn generate(
-            &self,
-            _frames: dynamo_runtime::pipeline::ManyIn<crate::experimental::actions::ActionFrame>,
-        ) -> Result<
-            dynamo_runtime::pipeline::ManyOut<crate::experimental::actions::ActionResponse>,
-            DynamoError,
-        > {
-            unreachable!("not used in validation tests")
-        }
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
-        }
-    }
-
-    fn llm_kind() -> EngineKind {
-        let (engine, _) = StateMockEngine::new(false);
-        EngineKind::Llm(engine)
-    }
-
-    #[test]
-    fn engine_control_policy_wraps_discovery_mutating_controls() {
-        assert_eq!(
-            engine_control_policy("start_profile"),
-            EngineControlPolicy::Direct
-        );
-        assert_eq!(
-            engine_control_policy("stop_profile"),
-            EngineControlPolicy::Direct
-        );
-        assert_eq!(
-            engine_control_policy("update_weights_from_disk"),
-            EngineControlPolicy::Direct
-        );
-        assert_eq!(
-            engine_control_policy("clear_kv_blocks"),
-            EngineControlPolicy::Direct
-        );
-        assert_eq!(
-            engine_control_policy("sleep"),
-            EngineControlPolicy::UnregisterBefore
-        );
-        assert_eq!(
-            engine_control_policy("pause_generation"),
-            EngineControlPolicy::UnregisterBefore
-        );
-        assert_eq!(
-            engine_control_policy("release_memory_occupation"),
-            EngineControlPolicy::UnregisterBefore
-        );
-        assert_eq!(
-            engine_control_policy("wake_up"),
-            EngineControlPolicy::RegisterAfter
-        );
-        assert_eq!(
-            engine_control_policy("resume_generation"),
-            EngineControlPolicy::RegisterAfter
-        );
-        assert_eq!(
-            engine_control_policy("resume_memory_occupation"),
-            EngineControlPolicy::RegisterAfter
-        );
-    }
-
-    #[test]
-    fn control_request_body_validation_requires_json_object() {
-        assert!(control_request_body_error(&serde_json::json!({})).is_none());
-        assert!(control_request_body_error(&serde_json::json!({"tags": ["kv_cache"]})).is_none());
-
-        for body in [
-            serde_json::json!(null),
-            serde_json::json!(true),
-            serde_json::json!("bad"),
-            serde_json::json!(["kv_cache"]),
-        ] {
-            let response = control_request_body_error(&body).unwrap();
-            assert!(control_response_is_error(&response));
-            assert_eq!(
-                response.get("message").and_then(|value| value.as_str()),
-                Some("engine control request body must be a JSON object")
-            );
-        }
-    }
-
-    #[test]
-    fn update_request_body_validation_requires_json_object() {
-        assert!(update_request_body_error(&serde_json::json!({})).is_none());
-        assert!(update_request_body_error(&serde_json::json!({"lora_name": "a"})).is_none());
-
-        for body in [
-            serde_json::json!(null),
-            serde_json::json!(true),
-            serde_json::json!("bad"),
-            serde_json::json!(["lora_name"]),
-        ] {
-            let response = update_request_body_error(&body).unwrap();
-            assert!(control_response_is_error(&response));
-            assert_eq!(
-                response.get("message").and_then(|value| value.as_str()),
-                Some("engine update request body must be a JSON object")
-            );
-        }
-    }
-
-    #[test]
-    fn control_response_error_detection_matches_backend_conventions() {
-        assert!(control_response_is_error(&serde_json::json!({
-            "status": "error"
-        })));
-        assert!(control_response_is_error(&serde_json::json!({
-            "status": "ERROR"
-        })));
-        assert!(control_response_is_error(&serde_json::json!({
-            "success": false
-        })));
-
-        assert!(!control_response_is_error(&serde_json::json!({
-            "status": "ok"
-        })));
-        assert!(!control_response_is_error(&serde_json::json!({
-            "success": true
-        })));
-        assert!(!control_response_is_error(&serde_json::json!({
-            "message": "ok"
-        })));
-    }
-
-    fn raw_kind() -> EngineKind {
-        EngineKind::Raw(Arc::new(ValidationRawMock))
-    }
-
     #[test]
     fn validate_model_input_llm_accepts_tokens() {
-        validate_model_input(ModelInput::Tokens, &llm_kind()).unwrap();
+        validate_llm_model_input(ModelInput::Tokens).unwrap();
     }
 
     #[test]
     fn validate_model_input_llm_rejects_text_and_tensor() {
         for input in [ModelInput::Text, ModelInput::Tensor] {
-            let e = validate_model_input(input, &llm_kind()).unwrap_err();
+            let e = validate_llm_model_input(input).unwrap_err();
             assert_eq!(
                 e.error_type(),
                 ErrorType::Backend(BackendError::InvalidArgument)
             );
             assert!(e.to_string().contains(input.as_str()));
         }
-    }
-
-    #[test]
-    fn validate_model_input_raw_accepts_text_and_tensor() {
-        validate_model_input(ModelInput::Text, &raw_kind()).unwrap();
-        validate_model_input(ModelInput::Tensor, &raw_kind()).unwrap();
-    }
-
-    #[test]
-    fn validate_model_input_raw_rejects_tokens() {
-        let e = validate_model_input(ModelInput::Tokens, &raw_kind()).unwrap_err();
-        assert_eq!(
-            e.error_type(),
-            ErrorType::Backend(BackendError::InvalidArgument)
-        );
-    }
-
-    // `from_kind` takes any kind, as an engine plugin's factory returns it; `run` refuses the
-    // one a `Worker` does not serve before it starts anything.
-    #[tokio::test]
-    async fn a_worker_built_from_an_action_engine_is_rejected_by_run() {
-        let worker = Worker::from_kind(
-            EngineKind::Action(Arc::new(ValidationActionMock)),
-            WorkerConfig::default(),
-        );
-        let e = worker
-            .run(Runtime::from_current().unwrap())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            e.error_type(),
-            ErrorType::Backend(BackendError::InvalidArgument)
-        );
-        assert!(e.to_string().contains("direct mode only"), "{e}");
     }
 
     #[tokio::test]
@@ -3181,28 +2137,23 @@ mod tests {
             route_to_encoder: true,
             ..WorkerConfig::default()
         };
-        let engine_config = EngineConfig {
-            model: "nvidia/Kimi-K2.5-NVFP4".to_string(),
-            runtime_data: [(
-                "sglang_worker_group_id".to_string(),
-                serde_json::json!("group-a"),
-            )]
-            .into(),
-            llm: Some(crate::engine::LlmRegistration {
-                context_length: Some(32_768),
-                total_kv_blocks: Some(100),
-                max_num_seqs: Some(16),
-                max_num_batched_tokens: Some(8192),
-                max_gpu_lora_count: Some(8),
-                enable_eagle: true,
-                ..Default::default()
-            }),
-            ..EngineConfig::default()
-        };
+        let mut description = Description::new("nvidia/Kimi-K2.5-NVFP4", config);
+        description.runtime_data = [(
+            "sglang_worker_group_id".to_string(),
+            serde_json::json!("group-a"),
+        )]
+        .into();
+        description.tokens = Some(TokenDescription {
+            context_length: Some(32_768),
+            total_kv_blocks: Some(100),
+            max_num_seqs: Some(16),
+            max_num_batched_tokens: Some(8192),
+            max_gpu_lora_count: Some(8),
+            enable_eagle: true,
+            ..Default::default()
+        });
 
-        let local_model = build_local_model(&config, &engine_config, false, None)
-            .await
-            .unwrap();
+        let local_model = build_local_model(&description).await.unwrap();
         let runtime_config = local_model.runtime_config();
 
         assert_eq!(runtime_config.context_length, Some(32_768));
@@ -3243,68 +2194,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_local_model_name_only_skips_fetch() {
-        // Raw media engines register name-only: a model_name that is neither a
-        // local path nor a valid HF repo must NOT trigger a fetch (the engine
-        // loads the model itself). If the gate regresses, this would attempt a
-        // network fetch and fail with BackendCannotConnect.
-        let bogus = "definitely/not-a-real-hf-model-xyz".to_string();
-        let config = WorkerConfig {
-            model_name: bogus.clone(),
-            endpoint_types: "images".to_string(),
-            ..WorkerConfig::default()
-        };
-        let engine_config = EngineConfig {
-            model: bogus,
-            ..EngineConfig::default()
-        };
-        // name_only=true must succeed offline; name_only=false would fetch.
-        build_local_model(&config, &engine_config, true, None)
-            .await
-            .expect("name-only build must not fetch");
-    }
-
-    #[tokio::test]
-    async fn build_local_model_carries_tensor_model_config() {
-        let tensor_model_config = dynamo_model_card::tensor_model::TensorModelConfig {
-            name: "identity".to_string(),
-            triton_model_config: Some(vec![1, 2, 3]),
-            ..Default::default()
-        };
-        let engine_config = EngineConfig {
-            model: "identity".to_string(),
-            ..Default::default()
-        };
-
-        let local_model = build_local_model(
-            &WorkerConfig::default(),
-            &engine_config,
-            true,
-            Some(tensor_model_config.clone()),
-        )
-        .await
-        .expect("tensor model card");
-
-        assert_eq!(
-            local_model.card().tensor_model_config.as_ref(),
-            Some(&tensor_model_config)
-        );
-    }
-
-    #[tokio::test]
     async fn build_local_model_carries_media_configuration() {
+        // The worker settings name no model files, so the card is built from
+        // the name alone.
         let config = WorkerConfig {
             media_decoder: Some(MediaDecoder::default()),
             media_fetcher: Some(MediaFetcher::default()),
             ..WorkerConfig::default()
         };
-        let engine_config = EngineConfig {
-            model: "media-config-test".to_string(),
-            model_aliases: vec!["media-alias".to_string()],
-            ..EngineConfig::default()
-        };
+        let mut description = Description::new("media-config-test", config);
+        description.model_aliases = vec!["media-alias".to_string()];
 
-        let local_model = build_local_model(&config, &engine_config, true, None)
+        let local_model = build_local_model(&description)
             .await
             .expect("name-only model with media config must build");
 
@@ -3338,6 +2239,7 @@ mod tests {
             model_name: "test-org/weights-free".to_string(),
             ..WorkerConfig::default()
         };
+        let description = Description::new("", config);
         temp_env::async_with_vars(
             [
                 (huggingface::HF_HUB_CACHE, cache.path().to_str()),
@@ -3345,7 +2247,7 @@ mod tests {
                 (huggingface::HF_HUB_OFFLINE, None),
                 (huggingface::HF_ENDPOINT, Some("http://127.0.0.1:9")),
             ],
-            build_local_model(&config, &EngineConfig::default(), false, None),
+            build_local_model(&description),
         )
         .await
         .expect("a weights-free cache must be enough to register");
@@ -3594,14 +2496,9 @@ mod tests {
             disaggregation_mode: DisaggregationMode::Decode,
             ..WorkerConfig::default()
         };
-        let engine_config = EngineConfig {
-            model: "test/model".to_string(),
-            ..EngineConfig::default()
-        };
+        let description = Description::new("test/model", config);
 
-        let local_model = build_local_model(&config, &engine_config, false, None)
-            .await
-            .unwrap();
+        let local_model = build_local_model(&description).await.unwrap();
         assert!(local_model.runtime_config().enable_local_indexer);
     }
 
@@ -3612,40 +2509,30 @@ mod tests {
             disaggregation_mode: DisaggregationMode::Aggregated,
             ..WorkerConfig::default()
         };
-        let engine_config = EngineConfig {
-            model: "test/model".to_string(),
-            ..EngineConfig::default()
-        };
+        let description = Description::new("test/model", config);
 
-        let local_model = build_local_model(&config, &engine_config, false, None)
-            .await
-            .unwrap();
+        let local_model = build_local_model(&description).await.unwrap();
         assert!(local_model.runtime_config().enable_local_indexer);
     }
 
     #[tokio::test]
     async fn build_local_model_publishes_disaggregated_endpoint_when_engine_provides_it() {
-        // Prefill engines populate `EngineConfig.bootstrap_host/port` in
-        // `start()`; `build_local_model` must surface that on the
-        // `ModelRuntimeConfig` so the frontend's PrefillRouter can take
+        // A prefill entry gives its bootstrap host and port in the token
+        // facts of its description; `build_local_model` must surface that on
+        // the `ModelRuntimeConfig` so the frontend's PrefillRouter can take
         // its optimised Bootstrap path.
         let config = WorkerConfig {
             disaggregation_mode: DisaggregationMode::Prefill,
             ..WorkerConfig::default()
         };
-        let engine_config = EngineConfig {
-            model: "test/model".to_string(),
-            llm: Some(crate::engine::LlmRegistration {
-                bootstrap_host: Some("10.0.0.5".to_string()),
-                bootstrap_port: Some(12345),
-                ..Default::default()
-            }),
-            ..EngineConfig::default()
-        };
+        let mut description = Description::new("test/model", config);
+        description.tokens = Some(TokenDescription {
+            bootstrap_host: Some("10.0.0.5".to_string()),
+            bootstrap_port: Some(12345),
+            ..Default::default()
+        });
 
-        let local_model = build_local_model(&config, &engine_config, false, None)
-            .await
-            .unwrap();
+        let local_model = build_local_model(&description).await.unwrap();
         let endpoint = local_model
             .runtime_config()
             .disaggregated_endpoint
@@ -3658,18 +2545,12 @@ mod tests {
     #[tokio::test]
     async fn build_local_model_skips_disaggregated_endpoint_when_engine_omits_it() {
         // Aggregated/decode workers don't have a bootstrap address —
-        // leaving both fields None on EngineConfig must keep the
+        // a description with neither field must keep the
         // disaggregated_endpoint slot empty so the router doesn't try to
         // route prefill traffic to them.
-        let config = WorkerConfig::default();
-        let engine_config = EngineConfig {
-            model: "test/model".to_string(),
-            ..EngineConfig::default()
-        };
+        let description = Description::new("test/model", WorkerConfig::default());
 
-        let local_model = build_local_model(&config, &engine_config, false, None)
-            .await
-            .unwrap();
+        let local_model = build_local_model(&description).await.unwrap();
         assert!(
             local_model
                 .runtime_config()
@@ -3679,367 +2560,355 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // Lifecycle state machine tests
+    // The worker and its connection
     // -------------------------------------------------------------------
 
-    use crate::engine::PreprocessedRequest;
-    use async_trait::async_trait;
-    use futures::stream::BoxStream;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Mock engine that records `cleanup` calls and lets a test drive
-    /// `start` success/failure via a flag.
-    struct StateMockEngine {
-        start_should_fail: bool,
-        start_calls: AtomicUsize,
-        cleanup_calls: Arc<AtomicUsize>,
+    fn sidecar_target(config: WorkerConfig) -> connection::EngineTarget {
+        connection::EngineTarget::new("fake://engine", HostKind::Sidecar, config)
     }
 
-    impl StateMockEngine {
-        fn new(start_should_fail: bool) -> (Arc<Self>, Arc<AtomicUsize>) {
-            let cleanup_calls = Arc::new(AtomicUsize::new(0));
-            let eng = Arc::new(Self {
-                start_should_fail,
-                start_calls: AtomicUsize::new(0),
-                cleanup_calls: cleanup_calls.clone(),
-            });
-            (eng, cleanup_calls)
+    /// A worker for the one entry of a connection of `fake`, made as the
+    /// runner makes it: `connect` under the time limit, the accept checks,
+    /// then the entry and the connection go to the worker.
+    pub(super) async fn fake_worker(fake: &FakePlugin, config: WorkerConfig) -> Worker {
+        let connection = connect_with_limit(fake, &sidecar_target(config))
+            .await
+            .expect("the fake engine is up");
+        let connection = HostedConnection::new(connection);
+        let accepted = accept(HostKind::Sidecar, connection.entries())
+            .unwrap_or_else(|rejection| panic!("the host rejects: {}", rejection.reason()));
+        Worker::new(accepted.served, connection)
+            .unwrap_or_else(|error| panic!("the worker refuses the entry: {error}"))
+    }
+
+    /// Prefill worker — only a prefill worker waits for a drain, so the
+    /// drain-ordering tests must use this.
+    fn prefill() -> WorkerConfig {
+        WorkerConfig {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..WorkerConfig::default()
         }
     }
 
-    #[async_trait]
-    impl LLMEngine for StateMockEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            self.start_calls.fetch_add(1, Ordering::SeqCst);
-            if self.start_should_fail {
-                Err(err(
-                    ErrorType::Backend(BackendError::EngineShutdown),
-                    "synthetic start failure",
-                ))
-            } else {
-                Ok(EngineConfig {
-                    model: "mock".to_string(),
-                    ..EngineConfig::default()
-                })
-            }
-        }
-
-        async fn generate(
-            &self,
-            _request: PreprocessedRequest,
-            _ctx: crate::engine::GenerateContext,
-        ) -> Result<
-            BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
-            DynamoError,
-        > {
-            unreachable!("not used in state machine tests")
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            self.cleanup_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    fn worker_with(engine: Arc<dyn LLMEngine>) -> Worker {
-        Worker::new(engine, WorkerConfig::default())
-    }
-
-    /// Prefill worker — the drain loop only runs for prefill (the framework
-    /// skips aggregated/decode), so drain-ordering tests must use this.
-    fn worker_with_prefill(engine: Arc<dyn LLMEngine>) -> Worker {
-        Worker::new(
-            engine,
-            WorkerConfig {
-                disaggregation_mode: DisaggregationMode::Prefill,
-                ..WorkerConfig::default()
-            },
-        )
-    }
-
     #[tokio::test]
-    async fn shutdown_during_runtime_connection_distinguishes_signals_from_failure() {
-        // Hold a real etcd connection before its first RPC can complete.
-        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let etcd_url = format!("http://{}", peer.local_addr().unwrap());
-        temp_env::async_with_vars(
-            [
-                ("DYN_DISCOVERY_BACKEND", Some("etcd")),
-                ("DYN_REQUEST_PLANE", Some("tcp")),
-                ("DYN_EVENT_PLANE", Some("zmq")),
-                ("DYN_SYSTEM_PORT", None),
-                ("NATS_SERVER", None),
-                ("ETCD_ENDPOINTS", Some(etcd_url.as_str())),
-                ("ETCD_STARTUP_CONNECT_TIMEOUT_SECONDS", Some("30")),
-                ("ETCD_AUTH_USERNAME", None),
-                ("ETCD_AUTH_PASSWORD", None),
-                ("ETCD_AUTH_CA", None),
-                ("ETCD_AUTH_CLIENT_CERT", None),
-                ("ETCD_AUTH_CLIENT_KEY", None),
-            ],
-            async {
-                for signal in [false, true] {
-                    let runtime = Runtime::from_current().unwrap();
-                    let shutdown = CancellationToken::new();
-                    let (engine, cleanup_calls) = StateMockEngine::new(false);
-                    let mut run = Box::pin(worker_with(engine.clone()).run_with_shutdown(
-                        runtime.clone(), None, shutdown.clone(),
-                    ));
-                    let (_connection, _) = tokio::select! {
-                        result = &mut run => panic!("worker completed before etcd replied: {result:?}"),
-                        peer = tokio::time::timeout(Duration::from_secs(5), peer.accept()) => {
-                            peer.unwrap().unwrap()
-                        }
-                    };
-                    if signal {
-                        // Exercise the same token as Worker's SIGTERM handler.
-                        shutdown.cancel();
-                    } else {
-                        runtime.mark_shutting_down();
-                    }
-                    let result = tokio::time::timeout(Duration::from_secs(5), run)
-                        .await
-                        .expect("pending runtime connection is cancelled");
-                    if signal {
-                        result.expect("SIGTERM before engine start exits cleanly");
-                    } else {
-                        assert_eq!(
-                            result.unwrap_err().error_type(),
-                            ErrorType::Backend(BackendError::CannotConnect),
-                        );
-                    }
-                    assert_eq!(engine.start_calls.load(Ordering::SeqCst), 0);
-                    assert_eq!(cleanup_calls.load(Ordering::SeqCst), 0);
-                    runtime.shutdown();
-                }
-            },
-        )
-        .await;
+    async fn a_worker_from_a_connection_starts_connected() {
+        let fake = FakePlugin::new();
+        let worker = fake_worker(&fake, WorkerConfig::default()).await;
+        assert_eq!(worker.description.model, FAKE_MODEL);
+        assert_eq!(worker.state, LifecycleState::Connected);
+        assert_eq!(fake.connects(), 1);
+        assert_eq!(fake.closes(), 0);
     }
 
+    /// A `connect` that fails gives its error and no connection, so the host
+    /// has nothing to close.
     #[tokio::test]
-    async fn start_engine_init_to_running_on_success() {
-        let (engine, _) = StateMockEngine::new(false);
-        let mut worker = worker_with(engine);
-        let cfg = worker.start_engine(0).await.expect("start");
-        assert_eq!(cfg.model, "mock");
-        assert_eq!(worker.state, LifecycleState::Running);
-    }
+    async fn a_failed_connect_gives_its_error_and_nothing_to_close() {
+        let fake = FakePlugin::new();
+        fake.fail_next_connects([err(
+            ErrorType::Backend(BackendError::EngineShutdown),
+            "synthetic start failure",
+        )]);
 
-    #[tokio::test]
-    async fn start_engine_init_to_start_failed_on_failure() {
-        let (engine, _) = StateMockEngine::new(true);
-        let mut worker = worker_with(engine);
-        let res = worker.start_engine(0).await;
-        assert!(res.is_err(), "start should fail");
-        // start() may have allocated partial state before raising; the
-        // state machine keeps cleanup() owed by parking in StartFailed.
-        assert_eq!(worker.state, LifecycleState::StartFailed);
-    }
+        let error = connect_with_limit(&fake, &sidecar_target(WorkerConfig::default()))
+            .await
+            .err()
+            .expect("connect should fail");
 
-    #[tokio::test]
-    async fn cleanup_once_runs_engine_cleanup_after_failed_start() {
-        // Regression: previously, cleanup_once short-circuited on
-        // `Stopped` after a failed start and engines were forced to
-        // wrap their own start() in try/except to release partial
-        // state. The state machine now owns the call.
-        let (engine, cleanup_calls) = StateMockEngine::new(true);
-        let mut worker = worker_with(engine);
-        let _ = worker.start_engine(0).await; // intentional failure
-
-        worker.cleanup_once().await;
         assert_eq!(
-            cleanup_calls.load(Ordering::SeqCst),
-            1,
-            "engine.cleanup() must run exactly once after a failed start \
-             so engines don't have to re-implement the guard"
+            error.error_type(),
+            ErrorType::Backend(BackendError::EngineShutdown)
         );
-        assert_eq!(worker.state, LifecycleState::Stopped);
-
-        // And still idempotent: a second call doesn't re-enter cleanup.
-        worker.cleanup_once().await;
-        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(worker.state, LifecycleState::Stopped);
+        assert!(error.to_string().contains("synthetic start failure"));
+        assert_eq!(fake.connects(), 1);
+        assert_eq!(fake.closes(), 0);
     }
 
     #[tokio::test]
     async fn cleanup_once_is_idempotent() {
-        let (engine, cleanup_calls) = StateMockEngine::new(false);
-        let mut worker = worker_with(engine);
-        worker.start_engine(0).await.unwrap();
+        let fake = FakePlugin::new();
+        let mut worker = fake_worker(&fake, WorkerConfig::default()).await;
 
         worker.cleanup_once().await;
         worker.cleanup_once().await;
         worker.cleanup_once().await;
 
-        // engine.cleanup() runs at most once even though cleanup_once was
+        // `close` of the plugin runs at most once even though cleanup_once was
         // called three times — guards against native double-teardown hangs.
-        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(worker.state, LifecycleState::Stopped);
+        assert_eq!(fake.closes(), 1);
+        assert_eq!(worker.state, LifecycleState::Closed);
     }
 
+    /// The worker serves the tokens payload: it refuses an entry with the
+    /// frames or the JSON payload.
     #[tokio::test]
-    async fn cleanup_once_noops_when_never_started() {
-        let (engine, cleanup_calls) = StateMockEngine::new(false);
-        let mut worker = worker_with(engine);
-        // Pre-start signal path: cleanup before start completes.
-        worker.cleanup_once().await;
-        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(worker.state, LifecycleState::Stopped);
-    }
+    async fn a_worker_for_an_entry_with_another_payload_is_an_invalid_argument() {
+        for entry in [FakeEntry::frames(), FakeEntry::json()] {
+            let fake = FakePlugin::new().with_entries([entry]);
+            let connection = connect_with_limit(&fake, &sidecar_target(WorkerConfig::default()))
+                .await
+                .expect("the fake engine is up");
+            let connection = HostedConnection::new(connection);
+            let entry = connection.entries().remove(0);
 
-    // The pre-start shutdown path is handled in `run_inner` via a
-    // `CancellationToken` cancellation check before `start_engine` is
-    // called — not by flipping state to `Stopped` first. There is no
-    // public path in the Worker that calls `start_engine` after state
-    // was independently flipped to `Stopped`, so we don't test that
-    // scenario at the state-machine level.
+            let error = Worker::new(entry, connection)
+                .err()
+                .expect("the worker must refuse the entry");
+
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            assert!(error.to_string().contains(NOT_BUILT), "{error}");
+        }
+    }
 
     // -------------------------------------------------------------------
-    // Orchestrator step-ordering tests
+    // The order of the steps after the withdraw
     // -------------------------------------------------------------------
 
     use std::sync::Mutex as StdMutex;
 
-    /// Serializes env-mutating drain tests in this module so cargo's parallel
-    /// test threads don't race on `DYN_PREFILL_DRAIN_TIMEOUT_S`.
-    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
-
-    /// Engine that records the order of `is_quiescent` and `cleanup` calls
-    /// into a shared log so tests can assert on sequencing.
-    struct OrderingMockEngine {
-        log: Arc<StdMutex<Vec<&'static str>>>,
-        is_quiescent_should_fail: bool,
+    /// What the fake saw at the start of `close`.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct CloseSeen {
+        /// The time of `close`, on the clock of tokio.
+        pub(super) at: tokio::time::Instant,
+        /// True if the calls token of the connection had fired.
+        pub(super) calls_token_fired: bool,
     }
 
-    impl OrderingMockEngine {
-        fn new(is_quiescent_should_fail: bool) -> (Arc<Self>, Arc<StdMutex<Vec<&'static str>>>) {
-            let log = Arc::new(StdMutex::new(Vec::new()));
-            let eng = Arc::new(Self {
-                log: log.clone(),
-                is_quiescent_should_fail,
-            });
-            (eng, log)
-        }
-    }
-
-    #[async_trait]
-    impl LLMEngine for OrderingMockEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            self.log.lock().unwrap().push("start");
-            Ok(EngineConfig {
-                model: "mock".to_string(),
-                ..EngineConfig::default()
-            })
-        }
-
-        async fn generate(
-            &self,
-            _request: PreprocessedRequest,
-            _ctx: crate::engine::GenerateContext,
-        ) -> Result<
-            BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
-            DynamoError,
-        > {
-            unreachable!("not used in orchestrator tests")
-        }
-
-        async fn is_quiescent(&self) -> Result<Option<bool>, DynamoError> {
-            self.log.lock().unwrap().push("is_quiescent");
-            if self.is_quiescent_should_fail {
-                Err(err(
-                    ErrorType::Backend(BackendError::Unknown),
-                    "synthetic is_quiescent failure",
-                ))
-            } else {
-                Ok(Some(true))
+    /// Record what the fake sees at the start of `close`, from now on.
+    pub(super) fn watch_close(
+        fake: &FakePlugin,
+        worker: &Worker,
+    ) -> Arc<StdMutex<Option<CloseSeen>>> {
+        let seen = Arc::new(StdMutex::new(None));
+        let calls = worker.connection.calls_token();
+        fake.at_close({
+            let seen = seen.clone();
+            move || {
+                *seen.lock().unwrap() = Some(CloseSeen {
+                    at: tokio::time::Instant::now(),
+                    calls_token_fired: calls.is_cancelled(),
+                });
             }
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            self.log.lock().unwrap().push("cleanup");
-            Ok(())
-        }
+        });
+        seen
     }
 
-    #[tokio::test]
+    /// The instant at which the calls token of the connection fires, on the
+    /// clock of tokio.
+    fn watch_calls_token(worker: &Worker) -> tokio::task::JoinHandle<tokio::time::Instant> {
+        let calls = worker.connection.calls_token();
+        tokio::spawn(async move {
+            calls.cancelled().await;
+            tokio::time::Instant::now()
+        })
+    }
+
+    /// True if `after` is `expected`, with the room that the timer of a
+    /// paused clock needs: it wakes on the next millisecond.
+    fn is_about(after: Duration, expected: Duration) -> bool {
+        after >= expected && after < expected + Duration::from_millis(5)
+    }
+
+    /// The shutdown timeout of the drain tests, in seconds. It leaves more
+    /// room than `DRAIN` needs, so the drain budget is the configured value.
+    const SHUTDOWN_TIMEOUT_SECS: u64 = 20;
+
+    /// The prefill drain budget of the drain tests.
+    const DRAIN: Duration = Duration::from_secs(7);
+
+    /// Run `test` with the shutdown timeout and the prefill drain budget of
+    /// the drain tests. The variables are process-global, so each test that
+    /// uses this is serial.
+    async fn with_drain_budget<F: std::future::Future>(test: F) -> F::Output {
+        use dynamo_runtime::config::environment_names::worker as env_worker;
+
+        temp_env::async_with_vars(
+            [
+                (
+                    env_worker::DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT,
+                    Some(SHUTDOWN_TIMEOUT_SECS.to_string()),
+                ),
+                (DRAIN_TIMEOUT_ENV, Some(DRAIN.as_secs().to_string())),
+            ],
+            test,
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
     async fn shutdown_steps_run_drain_before_cleanup() {
-        // Use the explicit-grace helper so we don't have to mutate the
-        // process-global env var (which would race other parallel tests).
-        let (engine, log) = OrderingMockEngine::new(false);
-        let mut worker = worker_with_prefill(engine);
-        worker.start_engine(0).await.unwrap();
+        // Use the explicit-grace helper so the grace period does not come
+        // from the process-global env var.
+        with_drain_budget(async {
+            let fake = FakePlugin::new();
+            let mut worker = fake_worker(&fake, prefill()).await;
+            let closed = watch_close(&fake, &worker);
+            let start = tokio::time::Instant::now();
 
-        worker.run_engine_shutdown_steps_with_grace(0.0).await;
+            worker.run_engine_shutdown_steps_with_grace(0.0).await;
 
-        let recorded = log.lock().unwrap().clone();
-        assert_eq!(
-            recorded,
-            vec!["start", "is_quiescent", "cleanup"],
-            "is_quiescent (drain) must run before cleanup"
-        );
+            assert_eq!(fake.order(), ["connect", "close"]);
+            let closed = closed.lock().unwrap().expect("`close` must run");
+            assert!(
+                is_about(closed.at - start, DRAIN),
+                "the drain wait must run before `close`: closed after {:?}",
+                closed.at - start
+            );
+        })
+        .await;
     }
 
-    // ENV_LOCK must span the `.await` below: it serializes the env set/restore
-    // window against other env-mutating drain tests, and the value must stay
-    // pinned while the awaited drain loop reads it. No code reachable from the
-    // await re-acquires ENV_LOCK, so there's no deadlock risk.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn shutdown_steps_drain_failure_does_not_block_cleanup() {
-        // is_quiescent errors are treated as "not idle"; the drain loop keeps
-        // polling until the budget expires, then cleanup still runs.
-        let _guard = ENV_LOCK.lock().unwrap();
-        let saved = std::env::var(DRAIN_TIMEOUT_ENV).ok();
-        // SAFETY: tests in this mod serialize env access via ENV_LOCK.
-        unsafe { std::env::set_var(DRAIN_TIMEOUT_ENV, "0") };
-
-        let (engine, log) = OrderingMockEngine::new(true); // is_quiescent fails
-        let mut worker = worker_with_prefill(engine);
-        worker.start_engine(0).await.unwrap();
-
-        worker.run_engine_shutdown_steps_with_grace(0.0).await;
-
-        // is_quiescent ran at least once (and errored), then cleanup ran.
-        let recorded = log.lock().unwrap().clone();
-        assert!(recorded.starts_with(&["start", "is_quiescent"]));
-        assert_eq!(recorded.last().copied(), Some("cleanup"));
-        assert_eq!(worker.state, LifecycleState::Stopped);
-
-        // SAFETY: see above.
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var(DRAIN_TIMEOUT_ENV, v),
-                None => std::env::remove_var(DRAIN_TIMEOUT_ENV),
-            }
-        }
-    }
-
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
     async fn shutdown_steps_skip_drain_for_non_prefill() {
-        // Drain is prefill-only: an aggregated (or decode) worker must go
-        // straight to cleanup without ever polling is_quiescent, regardless of
-        // what the engine would report. Guards the mode-gate invariant that
-        // makes the `Ok(None)` default safe (only prefill workers drain).
-        let (engine, log) = OrderingMockEngine::new(false);
-        let mut worker = worker_with(engine); // WorkerConfig::default() => Aggregated
-        worker.start_engine(0).await.unwrap();
+        // Drain is prefill-only: an aggregated or a decode worker must go
+        // straight to `close`, also when a drain budget is configured.
+        with_drain_budget(async {
+            for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Decode] {
+                let fake = FakePlugin::new();
+                let config = WorkerConfig {
+                    disaggregation_mode: mode,
+                    ..WorkerConfig::default()
+                };
+                let mut worker = fake_worker(&fake, config).await;
+                let closed = watch_close(&fake, &worker);
+                let start = tokio::time::Instant::now();
 
-        worker.run_engine_shutdown_steps_with_grace(0.0).await;
+                worker.run_engine_shutdown_steps_with_grace(0.0).await;
 
-        let recorded = log.lock().unwrap().clone();
-        assert_eq!(
-            recorded,
-            vec!["start", "cleanup"],
-            "non-prefill workers must not poll is_quiescent (no drain)"
-        );
+                assert_eq!(fake.order(), ["connect", "close"]);
+                let closed = closed.lock().unwrap().expect("`close` must run");
+                assert!(
+                    is_about(closed.at - start, Duration::ZERO),
+                    "non-prefill workers must not wait for a drain ({mode}): closed after {:?}",
+                    closed.at - start
+                );
+            }
+        })
+        .await;
     }
 
-    // The "drain skipped when engine never started" scenario isn't
-    // reachable through the public `Worker::run` flow — pre-start
-    // shutdown returns from `run_inner` before `serve_with_orchestrator`
-    // (and therefore `run_engine_shutdown_steps`) ever runs. So we don't
-    // pin a contract for run_engine_shutdown_steps in the Stopped state.
+    /// The stop sequence after the withdraw: the grace period, for a prefill
+    /// worker its drain budget, then `close`. The calls token fires only at
+    /// `close`, so an open call runs on until then.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn the_stop_steps_fire_the_calls_token_only_at_close() {
+        const GRACE: Duration = Duration::from_secs(3);
+
+        with_drain_budget(async {
+            for (config, close_after) in [
+                (WorkerConfig::default(), GRACE),
+                (prefill(), GRACE + DRAIN),
+            ] {
+                let fake = FakePlugin::new();
+                let mut worker = fake_worker(&fake, config).await;
+                let closed = watch_close(&fake, &worker);
+                let start = tokio::time::Instant::now();
+                let calls_token_fired = watch_calls_token(&worker);
+
+                worker
+                    .run_engine_shutdown_steps_with_grace(GRACE.as_secs_f64())
+                    .await;
+
+                let closed = closed.lock().unwrap().expect("`close` must run");
+                assert!(
+                    is_about(closed.at - start, close_after),
+                    "`close` must come after the waits: closed after {:?}",
+                    closed.at - start
+                );
+                assert!(
+                    closed.calls_token_fired,
+                    "the calls token must fire before `close` of the plugin"
+                );
+                let fired_after = calls_token_fired.await.unwrap() - start;
+                assert!(
+                    is_about(fired_after, close_after),
+                    "the calls token must not fire before the waits end: fired after {fired_after:?}"
+                );
+                assert_eq!(fake.closes(), 1);
+                assert_eq!(worker.state, LifecycleState::Closed);
+            }
+        })
+        .await;
+    }
+
+    /// The loss sequence after the withdraw: the calls token fires at once,
+    /// then the grace period, then `close`. A prefill worker waits for no
+    /// drain: the engine is gone.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn the_loss_steps_fire_the_calls_token_then_wait_then_close() {
+        const GRACE: Duration = Duration::from_secs(3);
+
+        with_drain_budget(async {
+            for config in [WorkerConfig::default(), prefill()] {
+                let fake = FakePlugin::new();
+                let mut worker = fake_worker(&fake, config).await;
+                let closed = watch_close(&fake, &worker);
+                let start = tokio::time::Instant::now();
+                let calls_token_fired = watch_calls_token(&worker);
+
+                worker
+                    .run_engine_loss_steps_with_grace(GRACE.as_secs_f64())
+                    .await;
+
+                let fired_after = calls_token_fired.await.unwrap() - start;
+                assert!(
+                    is_about(fired_after, Duration::ZERO),
+                    "the open calls must end before the grace period: the calls token fired after {fired_after:?}"
+                );
+                let closed = closed.lock().unwrap().expect("`close` must run");
+                assert!(
+                    is_about(closed.at - start, GRACE),
+                    "`close` must come after the grace period and no drain wait: closed after {:?}",
+                    closed.at - start
+                );
+                assert_eq!(fake.order(), ["connect", "close"]);
+                assert_eq!(fake.closes(), 1);
+                assert_eq!(worker.state, LifecycleState::Closed);
+            }
+        })
+        .await;
+    }
+
+    /// The steps after the withdraw are the loss sequence when the
+    /// connection reported its loss, and the stop sequence otherwise.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn the_shutdown_steps_follow_the_loss_of_the_connection() {
+        const GRACE: Duration = Duration::from_secs(3);
+
+        temp_env::async_with_vars([(GRACE_PERIOD_ENV, Some("3"))], async {
+            for (is_lost, fires_after) in [(true, Duration::ZERO), (false, GRACE)] {
+                let fake = FakePlugin::new();
+                let mut worker = fake_worker(&fake, WorkerConfig::default()).await;
+                let closed = watch_close(&fake, &worker);
+                let start = tokio::time::Instant::now();
+                let calls_token_fired = watch_calls_token(&worker);
+                if is_lost {
+                    worker.engine_lost.cancel();
+                }
+
+                worker.run_engine_shutdown_steps().await;
+
+                let fired_after = calls_token_fired.await.unwrap() - start;
+                assert!(
+                    is_about(fired_after, fires_after),
+                    "lost: {is_lost}; the calls token fired after {fired_after:?}"
+                );
+                let closed = closed.lock().unwrap().expect("`close` must run");
+                assert!(is_about(closed.at - start, GRACE), "lost: {is_lost}");
+                assert_eq!(fake.closes(), 1);
+            }
+        })
+        .await;
+    }
 
     #[test]
     fn grace_period_default_when_unset() {
@@ -4192,7 +3061,7 @@ mod tests {
 
     /// Regression: with the buggy deadline (timeout only, no grace
     /// reserve), a grace period at or above the timeout consumes the
-    /// whole budget and drain + cleanup never get scheduled. This is
+    /// whole budget and the drain wait + close never get scheduled. This is
     /// the default-env debug failure mode — DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_DEBUG
     /// (5) equals DEFAULT_GRACE_PERIOD_SECS (5.0), and the unregister
     /// network call (~ms-scale) tips sleep past the deadline. We use
@@ -4200,9 +3069,8 @@ mod tests {
     /// in virtual time.
     #[tokio::test(start_paused = true)]
     async fn timeout_alone_starves_drain_cleanup_when_grace_meets_timeout() {
-        let (engine, log) = OrderingMockEngine::new(false);
-        let mut worker = worker_with(engine);
-        worker.start_engine(0).await.unwrap();
+        let fake = FakePlugin::new();
+        let mut worker = fake_worker(&fake, WorkerConfig::default()).await;
 
         let timeout = Duration::from_secs(5);
         let grace = 5.1;
@@ -4212,41 +3080,51 @@ mod tests {
             tokio::time::timeout(timeout, worker.run_engine_shutdown_steps_with_grace(grace)).await;
         assert!(
             result.is_err(),
-            "buggy deadline must expire before drain/cleanup run"
+            "buggy deadline must expire before the drain wait and close run"
         );
 
-        let recorded = log.lock().unwrap().clone();
         assert_eq!(
-            recorded,
-            vec!["start"],
-            "drain and cleanup must not have been observed"
+            fake.order(),
+            ["connect"],
+            "the drain wait and close must not have been observed"
         );
     }
 
     /// The fix: deadline = timeout + grace. Same scenario as above —
-    /// grace exceeding the raw timeout — but drain and cleanup now both
-    /// complete because the grace sleep is reserved on top of the
+    /// grace exceeding the raw timeout — but the drain wait and close now
+    /// both complete because the grace sleep is reserved on top of the
     /// timeout budget.
     #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
     async fn shutdown_deadline_reserves_grace_so_drain_cleanup_complete() {
-        let (engine, log) = OrderingMockEngine::new(false);
-        let mut worker = worker_with_prefill(engine);
-        worker.start_engine(0).await.unwrap();
+        with_drain_budget(async {
+            let fake = FakePlugin::new();
+            let mut worker = fake_worker(&fake, prefill()).await;
+            let closed = watch_close(&fake, &worker);
+            let start = tokio::time::Instant::now();
 
-        let timeout = Duration::from_secs(5);
-        let grace = 5.1;
+            let timeout = graceful_shutdown_timeout();
+            assert_eq!(timeout, Duration::from_secs(SHUTDOWN_TIMEOUT_SECS));
+            let grace = timeout.as_secs_f64() + 0.1;
 
-        let deadline = shutdown_deadline(timeout, grace);
-        let result =
-            tokio::time::timeout(deadline, worker.run_engine_shutdown_steps_with_grace(grace))
-                .await;
-        assert!(
-            result.is_ok(),
-            "fixed deadline must allow drain + cleanup to finish"
-        );
+            let deadline = shutdown_deadline(timeout, grace);
+            let result =
+                tokio::time::timeout(deadline, worker.run_engine_shutdown_steps_with_grace(grace))
+                    .await;
+            assert!(
+                result.is_ok(),
+                "fixed deadline must allow the drain wait + close to finish"
+            );
 
-        let recorded = log.lock().unwrap().clone();
-        assert_eq!(recorded, vec!["start", "is_quiescent", "cleanup"]);
+            assert_eq!(fake.order(), ["connect", "close"]);
+            let closed = closed.lock().unwrap().expect("`close` must run");
+            assert!(
+                closed.at - start >= Duration::from_secs_f64(grace) + DRAIN,
+                "`close` must come after the grace period and the drain wait: closed after {:?}",
+                closed.at - start
+            );
+        })
+        .await;
     }
 
     // -------------------------------------------------------------------
@@ -4293,33 +3171,33 @@ mod tests {
     }
 }
 
-// Endpoint handoff and administrative-route lifecycle tests. Process-local
-// lifecycle tests run by default; only NATS-backed cases require `integration`.
+// Serving lifecycle tests on a real endpoint: the hold from the readiness of
+// the entry, the administrative route, the stop sequence and the loss
+// sequence. Process-local lifecycle tests run by default; only NATS-backed
+// cases require `integration`.
 #[cfg(test)]
 mod handoff_and_lifecycle_tests {
+    use super::tests::{CloseSeen, fake_worker, watch_close};
     use super::*;
-    use crate::engine::PreprocessedRequest;
-    use async_trait::async_trait;
+    use crate::testing::{FakeEntry, FakePlugin};
     use dynamo_runtime::discovery::DiscoveryQuery;
     #[cfg(feature = "integration")]
     use dynamo_runtime::discovery::{DiscoveryInstance, DiscoverySpec};
     #[cfg(feature = "integration")]
     use dynamo_runtime::distributed_test_utils::create_test_drt_async;
-    use futures::stream::BoxStream;
     use std::sync::Mutex as StdMutex;
     use tokio::sync::Notify;
 
     #[tokio::test]
     #[serial_test::serial]
     async fn encode_ingress_releases_outputs_while_inference_admission_is_full() {
-        use crate::engine::{GenerateContext, LLMEngineOutput};
+        use crate::engine::LLMEngineOutput;
         use dynamo_frontend_protocols::worker::FinishReason;
         use dynamo_runtime::pipeline::{
             InstanceSelector, PushRouter, PushRouterOptions, RouterMode, SingleIn,
         };
         use dynamo_runtime::protocols::{annotated::Annotated, maybe_error::MaybeError};
         use futures::StreamExt;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct OnlyWorker;
         impl InstanceSelector for OnlyWorker {
@@ -4371,39 +3249,6 @@ mod handoff_and_lifecycle_tests {
             return;
         }
 
-        struct Producer(Arc<AtomicUsize>);
-
-        #[async_trait]
-        impl LLMEngine for Producer {
-            async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
-                Ok(EngineConfig::default())
-            }
-
-            fn is_cleanup_request(&self, _: &PreprocessedRequest) -> bool {
-                true
-            }
-
-            async fn generate(
-                &self,
-                request: PreprocessedRequest,
-                _: GenerateContext,
-            ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError>
-            {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                if request.is_encoder_result_release() {
-                    Ok(Box::pin(futures::stream::iter([Ok(
-                        LLMEngineOutput::stop(),
-                    )])))
-                } else {
-                    Ok(Box::pin(futures::stream::pending()))
-                }
-            }
-
-            async fn cleanup(&self) -> Result<(), DynamoError> {
-                Ok(())
-            }
-        }
-
         fn request() -> PreprocessedRequest {
             PreprocessedRequest::builder()
                 .model("producer".to_string())
@@ -4423,27 +3268,36 @@ mod handoff_and_lifecycle_tests {
             ],
             async {
                 let endpoint = test_local_endpoint().await;
-                let calls = Arc::new(AtomicUsize::new(0));
-                let mut worker = Worker::new(
-                    Arc::new(Producer(calls.clone())),
+                // An encode entry whose release requests pass a full gate. An
+                // inference call stays open; a release call ends with a stop
+                // item.
+                let fake = FakePlugin::new().with_entries([FakeEntry::tokens().describe(
+                    |description| {
+                        description.model = "producer".to_string();
+                        description.release = ReleaseRule::EncoderResult;
+                    },
+                )]);
+                fake.script_stream([Ok(LLMEngineOutput::stop())]);
+                fake.hold_calls();
+                // The calls that reached the engine: the ones that it holds
+                // open and the ones that it answered.
+                let calls = {
+                    let fake = fake.clone();
+                    move || fake.held() + fake.served()
+                };
+                let mut worker = fake_worker(
+                    &fake,
                     WorkerConfig {
                         disaggregation_mode: DisaggregationMode::Encode,
                         ..WorkerConfig::default()
                     },
-                );
-                let engine_config = EngineConfig {
-                    model: "producer".to_string(),
-                    ..EngineConfig::default()
-                };
+                )
+                .await;
                 let shutdown = CancellationToken::new();
                 let serve = tokio::spawn({
                     let shutdown = shutdown.clone();
                     let endpoint = endpoint.clone();
-                    async move {
-                        worker
-                            .serve_with_orchestrator(&engine_config, endpoint, shutdown)
-                            .await
-                    }
+                    async move { worker.serve_with_orchestrator(endpoint, shutdown).await }
                 });
                 let client = endpoint.client().await.unwrap();
                 tokio::time::timeout(Duration::from_secs(5), async {
@@ -4479,7 +3333,7 @@ mod handoff_and_lifecycle_tests {
                         .err()
                         .expect("ordinary inference cannot bypass admission"),
                 };
-                assert_eq!(calls.load(Ordering::SeqCst), 1, "inference was admitted: {error}");
+                assert_eq!(calls(), 1, "inference was admitted: {error}");
                 let mut release = request();
                 release.encoder_result = Some(serde_json::json!({"ref": "producer-owned"}));
                 release.extra_args = Some(serde_json::json!({"release_encoder_result": true}));
@@ -4489,7 +3343,7 @@ mod handoff_and_lifecycle_tests {
                     .expect("release must bypass the full Encode gate")
                     .unwrap();
                 assert_eq!(ack.data.unwrap().finish_reason, Some(FinishReason::Stop));
-                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert_eq!(calls(), 2);
                 let refused = cleanup.dispatch(SingleIn::new(request())).await;
                 let error = match refused {
                     Err(error) => error.downcast::<DynamoError>().unwrap(),
@@ -4500,7 +3354,7 @@ mod handoff_and_lifecycle_tests {
                         .err()
                         .expect("held inference still fills the gate"),
                 };
-                assert_eq!(calls.load(Ordering::SeqCst), 2, "inference was admitted: {error}");
+                assert_eq!(calls(), 2, "inference was admitted: {error}");
                 drop(stream);
                 drop(held);
                 shutdown.cancel();
@@ -4541,500 +3395,33 @@ mod handoff_and_lifecycle_tests {
             .endpoint("generate")
     }
 
-    /// Mock engine that records endpoint/control lifecycle calls, lets a test
-    /// force `on_endpoint_ready` to fail, and advertises configurable
-    /// control/update sets.
-    struct HandoffMockEngine {
-        log: Arc<StdMutex<Vec<&'static str>>>,
-        endpoint_ready_should_fail: bool,
-        controls: Vec<String>,
-        updates: Vec<String>,
-        readiness: Option<tokio::sync::watch::Receiver<bool>>,
-    }
-
-    impl HandoffMockEngine {
-        fn new(
-            endpoint_ready_should_fail: bool,
-            controls: Vec<String>,
-            updates: Vec<String>,
-        ) -> (Arc<Self>, Arc<StdMutex<Vec<&'static str>>>) {
-            let log = Arc::new(StdMutex::new(Vec::new()));
-            let eng = Arc::new(Self {
-                log: log.clone(),
-                endpoint_ready_should_fail,
-                controls,
-                updates,
-                readiness: None,
-            });
-            (eng, log)
-        }
-
-        /// A mock that reports `readiness` and advertises `controls`.
-        fn with_readiness(
-            controls: Vec<String>,
-            readiness: tokio::sync::watch::Receiver<bool>,
-        ) -> (Arc<Self>, Arc<StdMutex<Vec<&'static str>>>) {
-            let log = Arc::new(StdMutex::new(Vec::new()));
-            let eng = Arc::new(Self {
-                log: log.clone(),
-                endpoint_ready_should_fail: false,
-                controls,
-                updates: Vec::new(),
-                readiness: Some(readiness),
-            });
-            (eng, log)
-        }
-    }
-
-    #[async_trait]
-    impl LLMEngine for HandoffMockEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            Ok(EngineConfig {
-                model: "mock".to_string(),
-                ..EngineConfig::default()
-            })
-        }
-
-        async fn generate(
-            &self,
-            _request: PreprocessedRequest,
-            _ctx: crate::engine::GenerateContext,
-        ) -> Result<
-            BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
-            DynamoError,
-        > {
-            unreachable!("not used in handoff tests")
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
-        }
-
-        async fn supported_controls(&self) -> Result<Vec<String>, DynamoError> {
-            self.log.lock().unwrap().push("supported_controls");
-            Ok(self.controls.clone())
-        }
-
-        fn validate_engine_control(
-            &self,
-            control: &str,
-            body: &serde_json::Value,
-        ) -> Result<(), DynamoError> {
-            self.log.lock().unwrap().push("validate_engine_control");
-            if control == "pause_generation"
-                && body.get("mode").and_then(serde_json::Value::as_str) == Some("malformed")
-            {
-                return Err(err(
-                    ErrorType::Backend(BackendError::InvalidArgument),
-                    "pause_generation mode must be abort, wait, or keep",
-                ));
-            }
-            Ok(())
-        }
-
-        async fn engine_control(
-            &self,
-            control: String,
-            body: serde_json::Value,
-        ) -> Result<serde_json::Value, DynamoError> {
-            self.log.lock().unwrap().push("engine_control");
-            self.validate_engine_control(&control, &body)?;
-            if control == "wake_up"
-                && body
-                    .get("tags")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|tags| !tags.is_empty())
-            {
-                Ok(serde_json::json!({
-                    "status": "partially_awake",
-                    "is_sleeping": true,
-                }))
-            } else if control == "wake_up" {
-                Ok(serde_json::json!({"status": "awake"}))
-            } else {
-                Ok(serde_json::json!({"status": "paused"}))
-            }
-        }
-
-        async fn supported_updates(&self) -> Result<Vec<String>, DynamoError> {
-            self.log.lock().unwrap().push("supported_updates");
-            Ok(self.updates.clone())
-        }
-
-        async fn engine_update(
-            &self,
-            _update: String,
-            _body: serde_json::Value,
-        ) -> Result<serde_json::Value, DynamoError> {
-            self.log.lock().unwrap().push("engine_update");
-            Ok(serde_json::json!({"status": "updated"}))
-        }
-
-        async fn on_endpoint_ready(
-            &self,
-            _endpoint: dynamo_runtime::component::Endpoint,
-        ) -> Result<(), DynamoError> {
-            self.log.lock().unwrap().push("on_endpoint_ready");
-            if self.endpoint_ready_should_fail {
-                Err(err(
-                    ErrorType::Backend(BackendError::Unknown),
-                    "synthetic on_endpoint_ready failure",
-                ))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn readiness(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
-            self.readiness.clone()
-        }
-    }
-
-    /// Engine that overrides only the required methods, so it inherits the
-    /// trait-default `on_endpoint_ready` / `supported_controls`.
-    struct DefaultsEngine;
-
-    #[async_trait]
-    impl LLMEngine for DefaultsEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            Ok(EngineConfig::default())
-        }
-
-        async fn generate(
-            &self,
-            _request: PreprocessedRequest,
-            _ctx: crate::engine::GenerateContext,
-        ) -> Result<
-            BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
-            DynamoError,
-        > {
-            unreachable!("not used in handoff tests")
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
-        }
-    }
-
-    /// The trait default `on_endpoint_ready` is a no-op that succeeds against a
-    /// real `Endpoint`.
-    #[cfg(feature = "integration")]
-    #[tokio::test]
-    async fn default_on_endpoint_ready_is_noop() {
-        let endpoint = test_endpoint().await;
-        let engine = Arc::new(DefaultsEngine);
-        engine
-            .on_endpoint_ready(endpoint)
-            .await
-            .expect("default on_endpoint_ready must succeed");
-    }
-
-    /// `serve_with_orchestrator` runs `on_endpoint_ready` before
-    /// `register_engine_controls` and `register_engine_updates`. Drive the same
-    /// three production calls in that order and assert: (1) the handoff is
-    /// observed before the engine is asked for its controls/updates, and (2) the
-    /// advertised control lands under `control/<name>` and the advertised update
-    /// under `update/<name>` in the DRT's engine-route registry, so
-    /// `/engine/control/<name>` and `/engine/update/<name>` become routable.
-    #[cfg(feature = "integration")]
-    #[tokio::test]
-    async fn handoff_precedes_registration_and_populates_namespaced_registry() {
-        let endpoint = test_endpoint().await;
-        let (engine, log) = HandoffMockEngine::new(
-            false,
-            vec!["start_profile".to_string()],
-            vec!["load_lora".to_string()],
-        );
-        let worker = Worker::new(engine, WorkerConfig::default());
-
-        // Mirror serve_with_orchestrator's handoff + registration calls exactly.
-        worker
-            .engine
-            .on_endpoint_ready(endpoint.clone())
-            .await
-            .expect("handoff should succeed");
-        worker
-            .register_engine_controls(&endpoint)
-            .await
-            .expect("control registration should succeed");
-        worker
-            .register_engine_updates(&endpoint)
-            .await
-            .expect("update registration should succeed");
-        worker.register_model_taint_update_route(&endpoint);
-
-        let recorded = log.lock().unwrap().clone();
-        assert_eq!(
-            recorded,
-            vec![
-                "on_endpoint_ready",
-                "supported_controls",
-                "supported_updates"
-            ],
-            "endpoint handoff must happen before controls/updates are enumerated/registered"
-        );
-        let routes = endpoint.drt().engine_routes();
-        assert!(
-            routes.get("control/start_profile").is_some(),
-            "advertised control must be registered under control/<name>"
-        );
-        assert!(
-            routes.get("update/load_lora").is_some(),
-            "advertised update must be registered under update/<name>"
-        );
-        assert!(
-            routes.get(MODEL_TAINT_UPDATE_ROUTE).is_some(),
-            "model taint updates must be registered for every common worker"
-        );
-        // Bare (unprefixed) keys must NOT be registered by the unified Worker.
-        assert!(
-            routes.get("start_profile").is_none(),
-            "control must not be registered under its bare name"
-        );
-        assert!(
-            routes.get("load_lora").is_none(),
-            "update must not be registered under its bare name"
-        );
-    }
-
-    /// Regression: malformed pause fields could unregister a serving worker
-    /// before validation, removing healthy capacity; this test catches it at
-    /// the engine-route/discovery boundary.
-    #[tokio::test]
-    async fn malformed_pause_does_not_execute_or_unregister_worker() {
-        let endpoint = test_local_endpoint().await;
-        endpoint.register_endpoint_instance().await.unwrap();
-        let (engine, log) =
-            HandoffMockEngine::new(false, vec!["pause_generation".to_string()], Vec::new());
-        let worker = Worker::new(engine, WorkerConfig::default());
-        worker
-            .register_engine_controls(&endpoint)
-            .await
-            .expect("control registration should succeed");
-
-        let callback = endpoint
-            .drt()
-            .engine_routes()
-            .get("control/pause_generation")
-            .unwrap();
-        let response = callback(serde_json::json!({"mode": "malformed"}))
-            .await
-            .unwrap();
-
-        assert!(control_response_is_error(&response));
-        assert!(
-            !log.lock().unwrap().contains(&"engine_control"),
-            "malformed input must be rejected before engine execution"
-        );
-        let endpoint_id = endpoint.id();
-        let instances = endpoint
-            .drt()
-            .discovery()
-            .list(DiscoveryQuery::Endpoint {
-                namespace: endpoint_id.namespace,
-                component: endpoint_id.component,
-                endpoint: endpoint_id.name,
-            })
-            .await
-            .unwrap();
-        assert_eq!(instances.len(), 1, "worker must remain in discovery");
-    }
-
-    /// Regression: known system URLs could reach an unstarted engine during
-    /// startup or mutate it after shutdown began; this test catches both at the
+    /// Regression: a known system URL could reach a worker during startup or
+    /// change it after shutdown began; this test catches both at the
     /// registered engine-route boundary.
     #[tokio::test]
-    async fn administrative_routes_reject_outside_the_serving_lifecycle() {
+    async fn the_model_taint_route_rejects_outside_the_serving_lifecycle() {
         let endpoint = test_local_endpoint().await;
-        let (engine, log) = HandoffMockEngine::new(
-            false,
-            vec!["start_profile".to_string()],
-            vec!["load_lora".to_string()],
-        );
-        let worker = Worker::new(engine, WorkerConfig::default());
-        worker.register_engine_controls(&endpoint).await.unwrap();
-        worker.register_engine_updates(&endpoint).await.unwrap();
-        let routes = endpoint.drt().engine_routes();
-        let control = routes.get("control/start_profile").unwrap();
-        let update = routes.get("update/load_lora").unwrap();
+        let worker = fake_worker(&FakePlugin::new(), WorkerConfig::default()).await;
+        worker.register_model_taint_update_route(&endpoint);
+        let update = endpoint
+            .drt()
+            .engine_routes()
+            .get(MODEL_TAINT_UPDATE_ROUTE)
+            .unwrap();
 
         for expected_state in ["starting", "shutting down"] {
-            for callback in [&control, &update] {
-                let response = callback(serde_json::json!({})).await.unwrap();
-                assert!(control_response_is_error(&response));
-                assert!(
-                    response["message"]
-                        .as_str()
-                        .is_some_and(|message| message.contains(expected_state)),
-                    "unexpected lifecycle response: {response}"
-                );
-            }
+            let response = update(serde_json::json!({"taints": []})).await.unwrap();
+            assert_eq!(response["status"], "error", "{response}");
+            assert!(
+                response["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(expected_state)),
+                "unexpected lifecycle response: {response}"
+            );
             if expected_state == "starting" {
                 worker.begin_engine_route_shutdown().await;
             }
         }
-
-        let recorded = log.lock().unwrap();
-        assert!(!recorded.contains(&"engine_control"));
-        assert!(!recorded.contains(&"engine_update"));
-    }
-
-    /// Regression: a tags-only wake could re-advertise a worker whose KV cache
-    /// or scheduler remained asleep, sending generation traffic to an unusable
-    /// engine; this test catches it at the discovery boundary.
-    #[tokio::test]
-    async fn partial_wake_does_not_register_the_serving_endpoint() {
-        let endpoint = test_local_endpoint().await;
-        let (engine, _) = HandoffMockEngine::new(false, vec!["wake_up".to_string()], Vec::new());
-        let worker = Worker::new(engine, WorkerConfig::default());
-        worker.register_engine_controls(&endpoint).await.unwrap();
-        worker.activate_engine_routes().await;
-
-        let callback = endpoint
-            .drt()
-            .engine_routes()
-            .get("control/wake_up")
-            .unwrap();
-        let response = callback(serde_json::json!({"tags": ["weights"]}))
-            .await
-            .unwrap();
-        assert_eq!(
-            response,
-            serde_json::json!({"status": "partially_awake", "is_sleeping": true})
-        );
-
-        let endpoint_id = endpoint.id();
-        let instances = endpoint
-            .drt()
-            .discovery()
-            .list(DiscoveryQuery::Endpoint {
-                namespace: endpoint_id.namespace,
-                component: endpoint_id.component,
-                endpoint: endpoint_id.name,
-            })
-            .await
-            .unwrap();
-        assert!(
-            instances.is_empty(),
-            "partially awake worker must stay hidden"
-        );
-    }
-
-    /// Regression: shutdown could unregister an endpoint while an in-flight
-    /// resume later re-registered it, leaving a stale routable worker. The
-    /// callback must be cancelled and release the lifecycle guard promptly.
-    #[tokio::test]
-    async fn shutdown_cancels_inflight_resume_before_final_unregister() {
-        let endpoint = test_local_endpoint().await;
-        endpoint.register_endpoint_instance().await.unwrap();
-        let worker = Worker::new(Arc::new(DefaultsEngine), WorkerConfig::default());
-        worker.activate_engine_routes().await;
-
-        let entered = Arc::new(Notify::new());
-        let callback: EngineRouteCallback = Arc::new({
-            let entered = entered.clone();
-            move |_| {
-                let entered = entered.clone();
-                Box::pin(async move {
-                    entered.notify_one();
-                    std::future::pending::<()>().await;
-                    unreachable!("pending callback must be cancelled by shutdown")
-                })
-            }
-        });
-        let callback = wrap_engine_control_callback(
-            "resume_generation".to_string(),
-            callback,
-            EngineKind::Llm(Arc::new(DefaultsEngine)),
-            endpoint.clone(),
-            worker.engine_route_lifecycle.clone(),
-            worker.engine_route_mutation.clone(),
-            worker.engine_route_shutdown.clone(),
-        );
-        let request = tokio::spawn(async move { callback(serde_json::json!({})).await.unwrap() });
-        entered.notified().await;
-
-        tokio::time::timeout(Duration::from_secs(1), worker.begin_engine_route_shutdown())
-            .await
-            .expect("shutdown must cancel the in-flight control");
-        endpoint.unregister_endpoint_instance().await.unwrap();
-        let response = request.await.unwrap();
-        assert!(control_response_is_error(&response));
-
-        let endpoint_id = endpoint.id();
-        let instances = endpoint
-            .drt()
-            .discovery()
-            .list(DiscoveryQuery::Endpoint {
-                namespace: endpoint_id.namespace,
-                component: endpoint_id.component,
-                endpoint: endpoint_id.name,
-            })
-            .await
-            .unwrap();
-        assert!(
-            instances.is_empty(),
-            "shutdown must leave no stale endpoint"
-        );
-    }
-
-    /// Regression: independent administrative calls could queue behind a slow
-    /// discovery-mutating control when all routes shared one exclusive mutex,
-    /// causing unbounded operator-visible latency; this test catches it at the
-    /// registered route-callback boundary.
-    #[tokio::test]
-    async fn direct_control_does_not_wait_for_discovery_mutation() {
-        let endpoint = test_local_endpoint().await;
-        let worker = Worker::new(Arc::new(DefaultsEngine), WorkerConfig::default());
-        worker.activate_engine_routes().await;
-
-        let entered = Arc::new(Notify::new());
-        let resume_callback: EngineRouteCallback = Arc::new({
-            let entered = entered.clone();
-            move |_| {
-                let entered = entered.clone();
-                Box::pin(async move {
-                    entered.notify_one();
-                    std::future::pending::<()>().await;
-                    unreachable!("pending callback must be cancelled by shutdown")
-                })
-            }
-        });
-        let resume_callback = wrap_engine_control_callback(
-            "resume_generation".to_string(),
-            resume_callback,
-            EngineKind::Llm(Arc::new(DefaultsEngine)),
-            endpoint.clone(),
-            worker.engine_route_lifecycle.clone(),
-            worker.engine_route_mutation.clone(),
-            worker.engine_route_shutdown.clone(),
-        );
-        let resume_request =
-            tokio::spawn(async move { resume_callback(serde_json::json!({})).await.unwrap() });
-        entered.notified().await;
-
-        let direct_callback: EngineRouteCallback =
-            Arc::new(|_| Box::pin(async { Ok(serde_json::json!({"status": "profiled"})) }));
-        let direct_callback = wrap_engine_control_callback(
-            "start_profile".to_string(),
-            direct_callback,
-            EngineKind::Llm(Arc::new(DefaultsEngine)),
-            endpoint,
-            worker.engine_route_lifecycle.clone(),
-            worker.engine_route_mutation.clone(),
-            worker.engine_route_shutdown.clone(),
-        );
-        let response = tokio::time::timeout(
-            Duration::from_secs(1),
-            direct_callback(serde_json::json!({})),
-        )
-        .await
-        .expect("direct control must not wait for discovery mutation")
-        .unwrap();
-        assert_eq!(response, serde_json::json!({"status": "profiled"}));
-
-        worker.begin_engine_route_shutdown().await;
-        assert!(control_response_is_error(&resume_request.await.unwrap()));
     }
 
     async fn serving_instances(endpoint: &dynamo_runtime::component::Endpoint) -> usize {
@@ -5065,69 +3452,28 @@ mod handoff_and_lifecycle_tests {
         .unwrap_or_else(|_| panic!("discovery never reached {expected} serving instances"));
     }
 
-    /// A serving worker with pause and resume controls, registered in discovery.
-    async fn pausable_worker() -> (dynamo_runtime::component::Endpoint, Worker) {
-        let endpoint = test_local_endpoint().await;
-        endpoint.register_endpoint_instance().await.unwrap();
-        let (engine, _) = HandoffMockEngine::new(
-            false,
-            vec![
-                "pause_generation".to_string(),
-                "resume_generation".to_string(),
-            ],
-            Vec::new(),
-        );
-        let worker = Worker::new(engine, WorkerConfig::default());
-        worker.register_engine_controls(&endpoint).await.unwrap();
-        worker.activate_engine_routes().await;
-        (endpoint, worker)
-    }
-
-    async fn control_answer(
-        endpoint: &dynamo_runtime::component::Endpoint,
-        name: &str,
-    ) -> serde_json::Value {
-        let callback = endpoint
-            .drt()
-            .engine_routes()
-            .get(&format!("control/{name}"))
-            .unwrap();
-        callback(serde_json::json!({})).await.unwrap()
-    }
-
-    async fn control(endpoint: &dynamo_runtime::component::Endpoint, name: &str) {
-        let response = control_answer(endpoint, name).await;
-        assert!(!control_response_is_error(&response), "{response}");
-    }
-
-    /// A serving worker whose engine reports readiness (`true` at first), with
-    /// pause and resume controls, registered in discovery.
+    /// A serving worker whose entry reports readiness (`true` at first),
+    /// registered in discovery.
     struct ReadinessWorker {
         endpoint: dynamo_runtime::component::Endpoint,
         worker: Worker,
         ready: tokio::sync::watch::Sender<bool>,
-        log: Arc<StdMutex<Vec<&'static str>>>,
     }
 
     async fn readiness_worker() -> ReadinessWorker {
-        let endpoint = test_local_endpoint().await;
+        readiness_worker_on(test_local_endpoint().await).await
+    }
+
+    async fn readiness_worker_on(endpoint: dynamo_runtime::component::Endpoint) -> ReadinessWorker {
         endpoint.register_endpoint_instance().await.unwrap();
         let (ready, readiness) = tokio::sync::watch::channel(true);
-        let (engine, log) = HandoffMockEngine::with_readiness(
-            vec![
-                "pause_generation".to_string(),
-                "resume_generation".to_string(),
-            ],
-            readiness,
-        );
-        let worker = Worker::new(engine, WorkerConfig::default());
-        worker.register_engine_controls(&endpoint).await.unwrap();
+        let fake = FakePlugin::new().with_entries([FakeEntry::tokens().with_readiness(readiness)]);
+        let worker = fake_worker(&fake, WorkerConfig::default()).await;
         worker.activate_engine_routes().await;
         ReadinessWorker {
             endpoint,
             worker,
             ready,
-            log,
         }
     }
 
@@ -5204,32 +3550,6 @@ mod handoff_and_lifecycle_tests {
         (step, entered, release)
     }
 
-    /// A resume control whose engine call notifies `entered`, then waits for
-    /// `release`, while it holds the discovery lock.
-    fn held_resume(
-        w: &ReadinessWorker,
-        entered: Arc<Notify>,
-        release: Arc<Notify>,
-    ) -> EngineRouteCallback {
-        let callback: EngineRouteCallback = Arc::new(move |_| {
-            let (entered, release) = (entered.clone(), release.clone());
-            Box::pin(async move {
-                entered.notify_one();
-                release.notified().await;
-                Ok(serde_json::json!({"status": "resumed"}))
-            })
-        });
-        wrap_engine_control_callback(
-            "resume_generation".to_string(),
-            callback,
-            EngineKind::Llm(Arc::new(DefaultsEngine)),
-            w.endpoint.clone(),
-            w.worker.engine_route_lifecycle.clone(),
-            w.worker.engine_route_mutation.clone(),
-            w.worker.engine_route_shutdown.clone(),
-        )
-    }
-
     /// An endpoint whose discovery is the file store, which refuses to remove
     /// an instance that is not there.
     async fn file_store_endpoint(store: &std::path::Path) -> dynamo_runtime::component::Endpoint {
@@ -5250,57 +3570,6 @@ mod handoff_and_lifecycle_tests {
             .component("lifecycle_comp")
             .unwrap()
             .endpoint("generate")
-    }
-
-    /// A worker paused through a control stays out of discovery when the engine
-    /// reports ready again; only the resume control returns it.
-    #[tokio::test]
-    async fn engine_readiness_never_registers_a_control_paused_worker() {
-        let w = readiness_worker().await;
-        let following = start_following(&w).await;
-
-        control(&w.endpoint, "pause_generation").await;
-        settle(&w.worker).await;
-        assert_eq!(serving_instances(&w.endpoint).await, 0);
-        // The engine withdraws readiness while paused, then reports it again
-        // before the operator resumes.
-        w.ready.send_replace(false);
-        settle(&w.worker).await;
-        w.ready.send_replace(true);
-        settle(&w.worker).await;
-        assert_eq!(
-            serving_instances(&w.endpoint).await,
-            0,
-            "engine readiness must not undo a control pause"
-        );
-
-        control(&w.endpoint, "resume_generation").await;
-        assert_eq!(serving_instances(&w.endpoint).await, 1);
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
-    }
-
-    /// While the engine takes no new requests, a resume control leaves the
-    /// worker out of discovery; the engine's return registers it.
-    #[tokio::test]
-    async fn resume_waits_for_engine_readiness() {
-        let w = readiness_worker().await;
-        let following = start_following(&w).await;
-
-        w.ready.send_replace(false);
-        wait_for_serving_instances(&w.endpoint, 0).await;
-        control(&w.endpoint, "pause_generation").await;
-        control(&w.endpoint, "resume_generation").await;
-        assert_eq!(
-            serving_instances(&w.endpoint).await,
-            0,
-            "a resume must not register an engine that takes no new requests"
-        );
-
-        w.ready.send_replace(true);
-        wait_for_serving_instances(&w.endpoint, 1).await;
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
     }
 
     /// A follower already waiting for the discovery-mutation lock when shutdown
@@ -5359,45 +3628,6 @@ mod handoff_and_lifecycle_tests {
             let _held = mutation.lock().await;
             serving_instances(&endpoint).await
         })
-    }
-
-    /// While the follower waits for the lock behind a control, readiness turns
-    /// `true` and then `false`, and a resume waits behind the follower. The
-    /// resume reads the latest value under the lock, so it leaves the endpoint
-    /// out of discovery.
-    #[tokio::test]
-    async fn resume_waits_for_readiness_that_changed_while_following_waited() {
-        let w = readiness_worker().await;
-        let following = start_following(&w).await;
-        w.ready.send_replace(false);
-        wait_for_serving_instances(&w.endpoint, 0).await;
-        control(&w.endpoint, "pause_generation").await;
-        settle(&w.worker).await;
-
-        // The held lock stands for a control that is still running.
-        let held = w.worker.engine_route_mutation.lock().await;
-        w.ready.send_replace(true);
-        yield_to_others().await;
-        w.ready.send_replace(false);
-        let resume = tokio::spawn({
-            let endpoint = w.endpoint.clone();
-            async move { control(&endpoint, "resume_generation").await }
-        });
-        yield_to_others().await;
-        let probe = probe_discovery(&w.worker, &w.endpoint);
-        yield_to_others().await;
-        drop(held);
-        join(resume, "the resume").await;
-        assert_eq!(
-            join(probe, "the probe").await,
-            0,
-            "a resume must not register an engine whose latest readiness is false"
-        );
-
-        w.ready.send_replace(true);
-        wait_for_serving_instances(&w.endpoint, 1).await;
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
     }
 
     /// The follower applies the readiness it reads under the lock, not a value
@@ -5480,19 +3710,14 @@ mod handoff_and_lifecycle_tests {
         join(following, "the follower").await;
     }
 
-    /// After a resume left registering to the follower, several readiness
-    /// changes in a row end at the latest value each time.
+    /// While the endpoint is out of discovery, several readiness changes in a
+    /// row end at the latest value each time.
     #[tokio::test]
-    async fn several_changes_after_a_deferred_resume_end_at_the_latest_value() {
+    async fn several_changes_while_withdrawn_end_at_the_latest_value() {
         let w = readiness_worker().await;
         let following = start_following(&w).await;
         w.ready.send_replace(false);
         wait_for_serving_instances(&w.endpoint, 0).await;
-        // Neither control makes a discovery call: the endpoint is already
-        // out, and the resume reads "not ready".
-        control(&w.endpoint, "pause_generation").await;
-        control(&w.endpoint, "resume_generation").await;
-        assert_eq!(serving_instances(&w.endpoint).await, 0);
 
         for (values, expected) in [([true, false, true], 1), ([false, true, false], 0)] {
             let held = w.worker.engine_route_mutation.lock().await;
@@ -5510,111 +3735,6 @@ mod handoff_and_lifecycle_tests {
             );
         }
 
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
-    }
-
-    /// A resume that takes the discovery lock before the follower has seen
-    /// "not ready" leaves the endpoint out; readiness returning registers it.
-    #[tokio::test]
-    async fn resume_before_the_follower_sees_not_ready_stays_out() {
-        let w = readiness_worker().await;
-        let following = start_following(&w).await;
-        control(&w.endpoint, "pause_generation").await;
-        settle(&w.worker).await;
-        assert_eq!(serving_instances(&w.endpoint).await, 0);
-
-        // The held lock stands for a control that is still running.
-        let held = w.worker.engine_route_mutation.lock().await;
-        let resume = tokio::spawn({
-            let endpoint = w.endpoint.clone();
-            async move { control_answer(&endpoint, "resume_generation").await }
-        });
-        yield_to_others().await; // the resume waits first
-        let probe = probe_discovery(&w.worker, &w.endpoint);
-        yield_to_others().await; // the probe waits second
-        w.ready.send_replace(false);
-        yield_to_others().await; // the follower waits third
-        drop(held);
-
-        let answer = join(resume, "the resume").await;
-        assert!(!control_response_is_error(&answer), "{answer}");
-        assert_eq!(
-            join(probe, "the probe").await,
-            0,
-            "a resume must not register an engine whose latest readiness is not SERVING"
-        );
-
-        w.ready.send_replace(true);
-        wait_for_serving_instances(&w.endpoint, 1).await;
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
-    }
-
-    /// A resume while the endpoint is in discovery, before the follower has
-    /// seen "not ready", leaves the endpoint out: it withdraws it itself.
-    #[tokio::test]
-    async fn a_resume_before_the_follower_sees_not_ready_withdraws_a_registered_endpoint() {
-        let w = readiness_worker().await;
-        let following = start_following(&w).await;
-
-        // The held lock stands for a control that is still running.
-        let held = w.worker.engine_route_mutation.lock().await;
-        let resume = tokio::spawn({
-            let endpoint = w.endpoint.clone();
-            async move { control_answer(&endpoint, "resume_generation").await }
-        });
-        yield_to_others().await; // the resume waits first
-        let probe = probe_discovery(&w.worker, &w.endpoint);
-        yield_to_others().await; // the probe waits second
-        w.ready.send_replace(false);
-        yield_to_others().await; // the follower waits third
-        drop(held);
-
-        let answer = join(resume, "the resume").await;
-        assert!(!control_response_is_error(&answer), "{answer}");
-        assert_eq!(
-            join(probe, "the probe").await,
-            0,
-            "a resume must not keep an engine whose latest readiness is not SERVING in discovery"
-        );
-
-        w.ready.send_replace(true);
-        wait_for_serving_instances(&w.endpoint, 1).await;
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
-    }
-
-    /// Readiness that turns "not ready" while a resume's engine call runs
-    /// keeps the endpoint out: the resume reads it after the call.
-    #[tokio::test]
-    async fn readiness_lost_during_a_resume_keeps_the_endpoint_out() {
-        let w = readiness_worker().await;
-        let following = start_following(&w).await;
-        control(&w.endpoint, "pause_generation").await;
-        settle(&w.worker).await;
-        assert_eq!(serving_instances(&w.endpoint).await, 0);
-
-        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let resume = held_resume(&w, entered.clone(), release.clone());
-        let resume = tokio::spawn(async move { resume(serde_json::json!({})).await.unwrap() });
-        wait_entered(&entered).await; // the resume holds the lock, inside the engine call
-        let probe = probe_discovery(&w.worker, &w.endpoint);
-        yield_to_others().await; // the probe waits first
-        w.ready.send_replace(false);
-        yield_to_others().await; // the follower waits second
-        release.notify_one();
-
-        let answer = join(resume, "the resume").await;
-        assert!(!control_response_is_error(&answer), "{answer}");
-        assert_eq!(
-            join(probe, "the probe").await,
-            0,
-            "a resume must not register an engine whose readiness turned NOT_SERVING during the resume call"
-        );
-
-        w.ready.send_replace(true);
-        wait_for_serving_instances(&w.endpoint, 1).await;
         shut_down(&w.worker).await;
         join(following, "the follower").await;
     }
@@ -5671,33 +3791,6 @@ mod handoff_and_lifecycle_tests {
         join(following, "the follower").await;
     }
 
-    /// Readiness lost while a resume's register is in flight: the resume
-    /// answers OK, and the follower's next pass withdraws the endpoint.
-    #[tokio::test]
-    async fn readiness_lost_during_a_resume_register_ends_withdrawn() {
-        let w = readiness_worker().await;
-        let following = start_following(&w).await;
-        control(&w.endpoint, "pause_generation").await;
-        settle(&w.worker).await;
-        let (step, entered, release) = hold();
-        let gate = install_gate(&w.worker, vec![step]).await;
-
-        let resume = tokio::spawn({
-            let endpoint = w.endpoint.clone();
-            async move { control_answer(&endpoint, "resume_generation").await }
-        });
-        wait_entered(&entered).await; // the resume read "ready"; its register is in flight
-        w.ready.send_replace(false);
-        release.notify_one();
-
-        let answer = join(resume, "the resume").await;
-        assert!(!control_response_is_error(&answer), "{answer}");
-        wait_for_serving_instances(&w.endpoint, 0).await;
-        assert_eq!(gate.attempts(), [true, false]);
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
-    }
-
     /// A follower change that fails leaves discovery as it was, and the
     /// follower makes it again after the retry interval.
     #[tokio::test]
@@ -5728,117 +3821,37 @@ mod handoff_and_lifecycle_tests {
         join(following, "the follower").await;
     }
 
-    /// A follower unregister that failed leaves discovery unknown, so a pause
-    /// right after still makes its own unregister call.
+    /// A follower register that fails leaves the endpoint out of discovery,
+    /// and the follower makes it again after the retry interval.
     #[tokio::test]
-    async fn a_pause_after_a_failed_follower_change_still_unregisters() {
+    async fn a_failed_follower_register_is_retried_until_discovery_matches() {
         let w = readiness_worker().await;
-        let gate = install_gate(&w.worker, vec![GateStep::Fail]).await;
         let following = start_following(&w).await;
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        settle(&w.worker).await;
+        let gate = install_gate(&w.worker, vec![GateStep::Fail]).await;
         tokio::time::pause();
 
-        w.ready.send_replace(false);
+        w.ready.send_replace(true);
         settle(&w.worker).await;
-        assert_eq!(serving_instances(&w.endpoint).await, 1);
-
-        // Nothing goes idle, so the retry timer cannot fire first.
-        control(&w.endpoint, "pause_generation").await;
-        assert_eq!(serving_instances(&w.endpoint).await, 0);
-        settle(&w.worker).await;
-        assert_eq!(
-            gate.attempts(),
-            [false, false],
-            "the pause must make its own unregister call"
-        );
-
-        control(&w.endpoint, "resume_generation").await;
+        // Nothing went idle since the pause, so the retry timer has not fired.
+        assert_eq!(gate.attempts(), [true]);
         assert_eq!(
             serving_instances(&w.endpoint).await,
             0,
-            "the live readiness is still not SERVING"
+            "a failed register leaves the endpoint where it was"
         );
-        w.ready.send_replace(true);
-        wait_for_serving_instances(&w.endpoint, 1).await;
-        assert_eq!(gate.attempts(), [false, false, true]);
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
-    }
 
-    /// A pause whose unregister fails answers the error and never reaches the
-    /// engine. It holds nothing: the follower makes the call for the wanted
-    /// state again, and readiness alone still moves the endpoint.
-    #[tokio::test]
-    async fn a_pause_whose_unregister_fails_does_not_run_and_changes_nothing() {
-        let w = readiness_worker().await;
-        let gate = install_gate(&w.worker, vec![GateStep::Fail]).await;
-        let following = start_following(&w).await;
-
-        let answer = control_answer(&w.endpoint, "pause_generation").await;
-        assert!(control_response_is_error(&answer), "{answer}");
-        assert!(
-            answer["message"].as_str().is_some_and(|message| message
-                .contains("failed to unregister endpoint before /engine/control/pause_generation")),
-            "{answer}"
-        );
-        // The follower's pass that the pause asked for registers again,
-        // because the failed call's outcome is unknown.
+        // Virtual time: the runtime goes idle and the clock jumps to the
+        // follower's retry timer. No readiness change asks for the pass.
+        tokio::time::sleep(READINESS_RETRY_INTERVAL).await;
         settle(&w.worker).await;
-        assert!(!w.log.lock().unwrap().contains(&"engine_control"));
+        assert_eq!(gate.attempts(), [true, true]);
         assert_eq!(serving_instances(&w.endpoint).await, 1);
-        assert_eq!(gate.attempts(), [false, true]);
 
-        w.ready.send_replace(false);
-        wait_for_serving_instances(&w.endpoint, 0).await;
-        // No hold was left behind: readiness alone returns the endpoint.
-        w.ready.send_replace(true);
-        wait_for_serving_instances(&w.endpoint, 1).await;
-        assert_eq!(gate.attempts(), [false, true, false, true]);
         shut_down(&w.worker).await;
         join(following, "the follower").await;
-    }
-
-    /// A resume whose register fails answers with the error, and the
-    /// follower, asked before the call, registers the endpoint at once.
-    #[tokio::test]
-    async fn a_resume_whose_register_fails_answers_the_error_and_following_retries() {
-        let w = readiness_worker().await;
-        let following = start_following(&w).await;
-        control(&w.endpoint, "pause_generation").await;
-        settle(&w.worker).await;
-        let gate = install_gate(&w.worker, vec![GateStep::Fail]).await;
-
-        let answer = control_answer(&w.endpoint, "resume_generation").await;
-        assert!(control_response_is_error(&answer), "{answer}");
-        let message = answer["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains(
-                "engine resumed but re-registration failed after /engine/control/resume_generation"
-            ) && message.contains("retry /engine/control/resume_generation to rejoin discovery"),
-            "{answer}"
-        );
-        // No readiness change and no retry timer: only the resume's request
-        // for a pass registers the endpoint.
-        wait_for_serving_instances(&w.endpoint, 1).await;
-        assert_eq!(gate.attempts(), [true, true]);
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
-    }
-
-    /// Without readiness there is no follower: a resume whose register fails
-    /// answers with the error, and retrying the resume registers, as before.
-    #[tokio::test]
-    async fn without_readiness_a_failed_resume_register_waits_for_a_retried_resume() {
-        let (endpoint, worker) = pausable_worker().await;
-        control(&endpoint, "pause_generation").await;
-        let gate = install_gate(&worker, vec![GateStep::Fail]).await;
-
-        let answer = control_answer(&endpoint, "resume_generation").await;
-        assert!(control_response_is_error(&answer), "{answer}");
-        assert_eq!(serving_instances(&endpoint).await, 0);
-        control(&endpoint, "resume_generation").await;
-        assert_eq!(serving_instances(&endpoint).await, 1);
-        assert_eq!(gate.attempts(), [true, true]);
-        worker.begin_engine_route_shutdown().await;
     }
 
     /// A follower change that took effect and then failed leaves discovery
@@ -5871,100 +3884,102 @@ mod handoff_and_lifecycle_tests {
         join(following, "the follower").await;
     }
 
-    /// A resume that reads "not ready" while the endpoint is still in (the
-    /// follower's unregister failed), and fails to withdraw it, answers OK;
-    /// the follower, asked before the call, withdraws it at once.
+    /// A follower register that took effect and then failed leaves discovery
+    /// unknown, so readiness that goes right after still makes its
+    /// unregister call.
     #[tokio::test]
-    async fn a_resume_that_cannot_withdraw_a_lagging_endpoint_answers_ok_and_following_retries() {
+    async fn a_register_that_took_effect_but_failed_is_withdrawn_again() {
         let w = readiness_worker().await;
-        let gate = install_gate(&w.worker, vec![GateStep::Fail, GateStep::Fail]).await;
         let following = start_following(&w).await;
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        settle(&w.worker).await;
+        let gate = install_gate(&w.worker, vec![GateStep::FailAfterCall]).await;
         tokio::time::pause();
 
-        w.ready.send_replace(false);
-        settle(&w.worker).await; // the follower's unregister failed; its timer is armed
-        assert_eq!(serving_instances(&w.endpoint).await, 1);
-
-        let answer = control_answer(&w.endpoint, "resume_generation").await;
-        assert!(!control_response_is_error(&answer), "{answer}");
-        assert_eq!(serving_instances(&w.endpoint).await, 1);
-        // Nothing went idle, so the retry timer has not fired: only the
-        // resume's request for a pass withdraws the endpoint.
-        settle(&w.worker).await;
-        assert_eq!(serving_instances(&w.endpoint).await, 0);
-        assert_eq!(gate.attempts(), [false, false, false]);
-
         w.ready.send_replace(true);
-        wait_for_serving_instances(&w.endpoint, 1).await;
+        settle(&w.worker).await; // the register took effect, then failed
+        assert_eq!(
+            serving_instances(&w.endpoint).await,
+            1,
+            "the register took effect"
+        );
+
+        // Readiness goes before the retry timer. Nothing goes idle, so only
+        // the change wakes the follower.
+        w.ready.send_replace(false);
+        settle(&w.worker).await;
+        assert_eq!(gate.attempts(), [true, false]);
+        assert_eq!(
+            serving_instances(&w.endpoint).await,
+            0,
+            "an engine that is not ready must not stay in discovery"
+        );
+
         shut_down(&w.worker).await;
         join(following, "the follower").await;
     }
 
-    /// Without readiness, a resume whose register took effect but failed
-    /// leaves discovery unknown, so the next pause still unregisters.
+    /// Readiness that returns after the follower's unregister took effect,
+    /// while that call has not returned, gets another pass, which registers
+    /// the endpoint again.
     #[tokio::test]
-    async fn without_readiness_a_pause_after_a_register_that_took_effect_but_failed_unregisters() {
-        let (endpoint, worker) = pausable_worker().await;
-        control(&endpoint, "pause_generation").await;
-        let gate = install_gate(&worker, vec![GateStep::FailAfterCall]).await;
+    async fn readiness_back_after_an_unregister_took_effect_ends_registered() {
+        let w = readiness_worker().await;
+        let (step, entered, release) = hold_after_call();
+        let gate = install_gate(&w.worker, vec![step]).await;
+        let following = start_following(&w).await;
 
-        let answer = control_answer(&endpoint, "resume_generation").await;
-        assert!(control_response_is_error(&answer), "{answer}");
+        w.ready.send_replace(false);
+        wait_entered(&entered).await; // the unregister took effect
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+        w.ready.send_replace(true);
+        release.notify_one();
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        settle(&w.worker).await;
+
         assert_eq!(
-            serving_instances(&endpoint).await,
+            serving_instances(&w.endpoint).await,
             1,
-            "the register took effect"
+            "the endpoint must not stay out while the engine serves"
         );
-        control(&endpoint, "pause_generation").await;
-        assert_eq!(
-            serving_instances(&endpoint).await,
-            0,
-            "a paused engine must not stay in discovery"
-        );
-        assert_eq!(gate.attempts(), [true, false]);
-        worker.begin_engine_route_shutdown().await;
+        assert_eq!(gate.attempts(), [false, true]);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
     }
 
-    /// A second pause-type control while the endpoint is already out of
-    /// discovery does not remove it again, so it also succeeds on a store that
-    /// refuses to remove a missing instance.
+    /// A second "not ready" value while the endpoint is already out of
+    /// discovery does not remove it again, so following also works on a store
+    /// that refuses to remove a missing instance.
     #[tokio::test]
-    async fn two_pause_controls_in_a_row_on_a_file_store_both_succeed() {
+    async fn a_repeated_not_ready_value_on_a_file_store_makes_no_second_discovery_call() {
         let store = tempfile::tempdir().unwrap();
-        let endpoint = file_store_endpoint(store.path()).await;
-        endpoint.register_endpoint_instance().await.unwrap();
-        let (engine, log) = HandoffMockEngine::new(
-            false,
-            vec![
-                "pause_generation".to_string(),
-                "sleep".to_string(),
-                "resume_generation".to_string(),
-            ],
-            Vec::new(),
-        );
-        let worker = Worker::new(engine, WorkerConfig::default());
-        worker.register_engine_controls(&endpoint).await.unwrap();
-        worker.activate_engine_routes().await;
+        let w = readiness_worker_on(file_store_endpoint(store.path()).await).await;
+        let gate = install_gate(&w.worker, Vec::new()).await;
+        let following = start_following(&w).await;
 
-        control(&endpoint, "pause_generation").await;
-        wait_for_serving_instances(&endpoint, 0).await;
-        control(&endpoint, "sleep").await;
-        let engine_calls = log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|call| **call == "engine_control")
-            .count();
-        assert_eq!(engine_calls, 2, "both controls reach the engine");
-        control(&endpoint, "resume_generation").await;
-        wait_for_serving_instances(&endpoint, 1).await;
-        worker.begin_engine_route_shutdown().await;
-        endpoint.drt().shutdown();
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        settle(&w.worker).await;
+        w.ready.send_replace(false);
+        settle(&w.worker).await;
+        assert_eq!(
+            gate.attempts(),
+            [false],
+            "the second value must not remove the endpoint again"
+        );
+
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        settle(&w.worker).await;
+        assert_eq!(gate.attempts(), [false, true]);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+        w.endpoint.drt().shutdown();
     }
 
-    /// An engine that drops its readiness sender while ready stops the
-    /// following and leaves the endpoint in; the controls still work, on the
-    /// last value.
+    /// An entry that drops its readiness sender while ready stops the
+    /// following and leaves the endpoint in: the last value stays in force.
     #[tokio::test]
     async fn a_dropped_readiness_sender_while_ready_keeps_the_endpoint() {
         let w = readiness_worker().await;
@@ -5973,7 +3988,6 @@ mod handoff_and_lifecycle_tests {
             endpoint,
             worker,
             ready,
-            ..
         } = w;
         drop(ready);
 
@@ -5982,15 +3996,15 @@ mod handoff_and_lifecycle_tests {
             .expect("following must stop once the sender drops")
             .unwrap();
         assert_eq!(serving_instances(&endpoint).await, 1);
-        control(&endpoint, "pause_generation").await;
-        assert_eq!(serving_instances(&endpoint).await, 0);
-        control(&endpoint, "resume_generation").await;
-        assert_eq!(serving_instances(&endpoint).await, 1);
+        assert!(
+            worker.engine_route_mutation.lock().await.is_engine_ready(),
+            "the last value, ready, must stay in force"
+        );
         worker.begin_engine_route_shutdown().await;
     }
 
     /// A sender dropped while the endpoint is withdrawn leaves it out: the
-    /// last value, "not ready", stays in force, so a resume does not register.
+    /// last value, "not ready", stays in force.
     #[tokio::test]
     async fn a_dropped_readiness_sender_while_withdrawn_keeps_the_endpoint_out() {
         let w = readiness_worker().await;
@@ -6001,7 +4015,6 @@ mod handoff_and_lifecycle_tests {
             endpoint,
             worker,
             ready,
-            ..
         } = w;
         drop(ready);
 
@@ -6009,8 +4022,11 @@ mod handoff_and_lifecycle_tests {
             .await
             .expect("following must stop once the sender drops")
             .unwrap();
-        control(&endpoint, "resume_generation").await;
         assert_eq!(serving_instances(&endpoint).await, 0);
+        assert!(
+            !worker.engine_route_mutation.lock().await.is_engine_ready(),
+            "the last value, not ready, must stay in force"
+        );
         worker.begin_engine_route_shutdown().await;
     }
 
@@ -6096,130 +4112,54 @@ mod handoff_and_lifecycle_tests {
         assert_eq!(serving_instances(&w.endpoint).await, 0);
     }
 
-    /// Shutdown during a resume's register cancels it: the resume answers
-    /// that the worker is shutting down, and nothing registers.
+    /// An entry that reports no readiness is not followed: following returns
+    /// at once and the endpoint stays in discovery.
     #[tokio::test]
-    async fn shutdown_during_a_resume_register_registers_nothing() {
-        let (endpoint, worker) = pausable_worker().await;
-        control(&endpoint, "pause_generation").await;
-        let (step, entered, release) = hold();
-        let gate = install_gate(&worker, vec![step]).await;
-
-        let resume = tokio::spawn({
-            let endpoint = endpoint.clone();
-            async move { control_answer(&endpoint, "resume_generation").await }
-        });
-        wait_entered(&entered).await; // the register waits before discovery
-        tokio::time::timeout(Duration::from_secs(1), worker.begin_engine_route_shutdown())
-            .await
-            .expect("shutdown must cancel the register in flight");
-        let answer = join(resume, "the resume").await;
-        assert!(control_response_is_error(&answer), "{answer}");
+    async fn an_entry_with_no_readiness_is_not_followed() {
+        let endpoint = test_local_endpoint().await;
+        endpoint.register_endpoint_instance().await.unwrap();
+        let worker = fake_worker(&FakePlugin::new(), WorkerConfig::default()).await;
+        worker.activate_engine_routes().await;
         assert!(
-            answer["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("shutting down")),
-            "{answer}"
-        );
-        release.notify_one();
-        yield_to_others().await;
-
-        assert_eq!(gate.attempts(), [true]);
-        assert_eq!(serving_instances(&endpoint).await, 0);
-    }
-
-    /// A pause whose client goes away after its unregister took effect holds
-    /// nothing: the follower registers the endpoint again, and the engine
-    /// call never ran.
-    #[tokio::test]
-    async fn a_pause_dropped_after_its_unregister_took_effect_returns_the_endpoint() {
-        let w = readiness_worker().await;
-        let following = start_following(&w).await;
-        let (step, entered, _release) = hold_after_call();
-        let gate = install_gate(&w.worker, vec![step]).await;
-
-        let pause = tokio::spawn({
-            let endpoint = w.endpoint.clone();
-            async move { control_answer(&endpoint, "pause_generation").await }
-        });
-        wait_entered(&entered).await; // the unregister took effect
-        assert_eq!(serving_instances(&w.endpoint).await, 0);
-        pause.abort(); // as the HTTP server does when the client disconnects
-        settle(&w.worker).await;
-
-        assert!(pause.await.unwrap_err().is_cancelled());
-        assert_eq!(
-            serving_instances(&w.endpoint).await,
-            1,
-            "a dropped pause must not leave the endpoint out while the engine serves"
-        );
-        assert_eq!(gate.attempts(), [false, true]);
-        assert!(!w.log.lock().unwrap().contains(&"engine_control"));
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
-    }
-
-    /// A resume whose client goes away while its register waits has already
-    /// cleared its hold: the follower, asked before the call, registers the
-    /// endpoint.
-    #[tokio::test]
-    async fn a_resume_dropped_before_its_register_leaves_following_to_register() {
-        let w = readiness_worker().await;
-        let following = start_following(&w).await;
-        control(&w.endpoint, "pause_generation").await;
-        settle(&w.worker).await;
-        let (step, entered, _release) = hold();
-        let gate = install_gate(&w.worker, vec![step]).await;
-
-        let resume = tokio::spawn({
-            let endpoint = w.endpoint.clone();
-            async move { control_answer(&endpoint, "resume_generation").await }
-        });
-        wait_entered(&entered).await; // the register waits before discovery
-        resume.abort(); // as the HTTP server does when the client disconnects
-        settle(&w.worker).await;
-
-        assert!(resume.await.unwrap_err().is_cancelled());
-        assert_eq!(
-            serving_instances(&w.endpoint).await,
-            1,
-            "a dropped resume must leave registering to the follower"
-        );
-        assert_eq!(gate.attempts(), [true, true]);
-        shut_down(&w.worker).await;
-        join(following, "the follower").await;
-    }
-
-    /// The trait default reports no readiness, so the `Worker` follows nothing
-    /// for an engine that does not opt in.
-    #[test]
-    fn llm_engine_reports_no_readiness_by_default() {
-        assert!(
-            EngineKind::Llm(Arc::new(DefaultsEngine))
-                .readiness()
+            worker
+                .engine_route_mutation
+                .lock()
+                .await
+                .readiness
                 .is_none()
         );
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            follow_engine_readiness(
+                &endpoint,
+                &worker.engine_route_lifecycle,
+                &worker.engine_route_mutation,
+                &worker.engine_route_shutdown,
+            ),
+        )
+        .await
+        .expect("following an entry with no readiness must return at once");
+        assert_eq!(serving_instances(&endpoint).await, 1);
+        worker.begin_engine_route_shutdown().await;
     }
 
-    /// Assemble a worker whose engine supplies no health-check payload — the
-    /// `LLMEngine` trait default — over the in-memory discovery runtime, and
-    /// hand back the health handle the runtime's health route reads. With no
+    /// Assemble a worker whose entry has no canary and whose operator set no
+    /// health-check payload, over the in-memory discovery runtime, and hand
+    /// back the health handle the runtime's health route reads. With no
     /// payload there is no canary target, so the route resolves to whichever of
     /// the remaining branches the caller's environment selects.
     async fn payload_free_serving_worker() -> (
         dynamo_runtime::component::Endpoint,
         Arc<parking_lot::Mutex<dynamo_runtime::SystemHealth>>,
         Worker,
-        EngineConfig,
     ) {
         let endpoint = test_local_endpoint().await;
         let system_health = endpoint.drt().system_health();
-        let worker = Worker::new(Arc::new(DefaultsEngine), WorkerConfig::default());
-        let engine_config = EngineConfig {
-            model: "payload-free-mock".to_string(),
-            ..EngineConfig::default()
-        };
-        (endpoint, system_health, worker, engine_config)
+        let fake = FakePlugin::new().with_entries([FakeEntry::tokens()
+            .describe(|description| description.model = "payload-free-mock".to_string())]);
+        let worker = fake_worker(&fake, WorkerConfig::default()).await;
+        (endpoint, system_health, worker)
     }
 
     async fn health_reaches(
@@ -6287,53 +4227,44 @@ mod handoff_and_lifecycle_tests {
         }
     }
 
-    /// A pause control leaves the endpoint out of discovery, so readiness must
-    /// be withdrawn with it and restored only once a resume control has
-    /// re-registered.
+    /// While the entry is not ready the endpoint is out of discovery, so
+    /// readiness must be withdrawn with it and restored only once the
+    /// endpoint is registered again.
     #[tokio::test]
     #[serial_test::serial]
-    async fn engine_controls_track_readiness_with_discovery() {
-        with_each_health_route_shape(engine_controls_track_readiness_case).await;
+    async fn the_readiness_of_the_entry_tracks_health_with_discovery() {
+        with_each_health_route_shape(readiness_tracks_health_case).await;
     }
 
-    async fn engine_controls_track_readiness_case() {
-        let endpoint = test_local_endpoint().await;
-        let system_health = endpoint.drt().system_health();
-        let (engine, _) = HandoffMockEngine::new(
-            false,
-            vec!["sleep".to_string(), "wake_up".to_string()],
-            Vec::new(),
-        );
-        let worker = Worker::new(engine, WorkerConfig::default());
-        worker.register_engine_controls(&endpoint).await.unwrap();
-        worker.activate_engine_routes().await;
-        endpoint.register_endpoint_instance().await.unwrap();
-        set_worker_health(&endpoint, HealthStatus::Ready);
+    async fn readiness_tracks_health_case() {
+        let w = readiness_worker().await;
+        let system_health = w.endpoint.drt().system_health();
+        set_worker_health(&w.endpoint, HealthStatus::Ready);
+        let following = start_following(&w).await;
+        assert!(system_health.lock().get_health_status().0);
 
-        let routes = endpoint.drt().engine_routes();
-        let response = routes.get("control/sleep").unwrap()(serde_json::json!({}))
-            .await
-            .unwrap();
-        assert_eq!(response, serde_json::json!({"status": "paused"}));
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        settle(&w.worker).await;
         assert!(
             !system_health.lock().get_health_status().0,
             "an unregistered worker must not keep reporting ready"
         );
 
-        let response = routes.get("control/wake_up").unwrap()(serde_json::json!({}))
-            .await
-            .unwrap();
-        assert_eq!(response, serde_json::json!({"status": "awake"}));
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        settle(&w.worker).await;
         assert!(
             system_health.lock().get_health_status().0,
             "a re-registered worker must report ready again"
         );
 
-        worker.begin_engine_route_shutdown().await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
     }
 
-    /// A resume that withdraws the endpoint before following starts can be
-    /// followed by the start-up Ready write. The follower's first pass then
+    /// An entry that is not ready when following starts can be followed by a
+    /// Ready write. The follower's first pass then withdraws the endpoint and
     /// sets health from what discovery holds.
     #[tokio::test]
     #[serial_test::serial]
@@ -6345,9 +4276,7 @@ mod handoff_and_lifecycle_tests {
         let w = readiness_worker().await;
         let system_health = w.endpoint.drt().system_health();
         w.ready.send_replace(false);
-        control(&w.endpoint, "resume_generation").await;
-        assert_eq!(serving_instances(&w.endpoint).await, 0);
-        // Stands for the start-up health write, which comes after the resume.
+        // Stands for a health write that comes before the first pass.
         set_worker_health(&w.endpoint, HealthStatus::Ready);
         assert!(system_health.lock().get_health_status().0);
 
@@ -6362,20 +4291,21 @@ mod handoff_and_lifecycle_tests {
     }
 
     /// The canary-backed row: with verification enabled and a target registered,
-    /// a resume must not publish endpoint readiness on the worker's say-so. This
-    /// is the one configuration where writing `Ready` straight to the endpoint
-    /// layer would differ from deferring to `set_endpoint_registered`.
+    /// the return of readiness must not publish endpoint readiness on the
+    /// worker's say-so. This is the one configuration where writing `Ready`
+    /// straight to the endpoint layer would differ from deferring to
+    /// `set_endpoint_registered`.
     #[tokio::test]
     #[serial_test::serial]
-    async fn resume_defers_to_the_canary_when_a_target_is_registered() {
+    async fn a_readiness_flip_defers_to_the_canary_when_a_target_is_registered() {
         temp_env::async_with_vars(
             [("DYN_HEALTH_CHECK_ENABLED", Some("true"))],
-            resume_defers_to_the_canary_case(),
+            readiness_flip_defers_to_the_canary_case(),
         )
         .await;
     }
 
-    async fn resume_defers_to_the_canary_case() {
+    async fn readiness_flip_defers_to_the_canary_case() {
         let endpoint = test_local_endpoint().await;
         let system_health = endpoint.drt().system_health();
         assert!(
@@ -6397,18 +4327,11 @@ mod handoff_and_lifecycle_tests {
             serde_json::json!({}),
         );
 
-        let (engine, _) = HandoffMockEngine::new(
-            false,
-            vec!["sleep".to_string(), "wake_up".to_string()],
-            Vec::new(),
-        );
-        let worker = Worker::new(engine, WorkerConfig::default());
-        worker.register_engine_controls(&endpoint).await.unwrap();
-        worker.activate_engine_routes().await;
-        endpoint.register_endpoint_instance().await.unwrap();
+        let w = readiness_worker_on(endpoint).await;
+        let following = start_following(&w).await;
 
         // The worker asserting readiness must not override an unverified canary.
-        set_worker_health(&endpoint, HealthStatus::Ready);
+        set_worker_health(&w.endpoint, HealthStatus::Ready);
         assert!(
             !system_health.lock().get_health_status().0,
             "a canary-backed endpoint must wait for verification, not the worker"
@@ -6417,95 +4340,161 @@ mod handoff_and_lifecycle_tests {
         // Stand in for a successful canary probe.
         system_health
             .lock()
-            .set_endpoint_health_status(endpoint.name(), HealthStatus::Ready);
+            .set_endpoint_health_status(w.endpoint.name(), HealthStatus::Ready);
         assert!(system_health.lock().get_health_status().0);
 
-        let routes = endpoint.drt().engine_routes();
-        routes.get("control/sleep").unwrap()(serde_json::json!({}))
-            .await
-            .unwrap();
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        settle(&w.worker).await;
         assert!(
             !system_health.lock().get_health_status().0,
-            "a paused worker must not keep reporting ready"
+            "a withdrawn worker must not keep reporting ready"
         );
 
-        routes.get("control/wake_up").unwrap()(serde_json::json!({}))
-            .await
-            .unwrap();
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        settle(&w.worker).await;
         assert!(
             !system_health.lock().get_health_status().0,
-            "resume must leave readiness to the canary while a target is registered"
+            "the return of readiness must leave readiness to the canary while a target is registered"
         );
 
         system_health
             .lock()
-            .set_endpoint_health_status(endpoint.name(), HealthStatus::Ready);
+            .set_endpoint_health_status(w.endpoint.name(), HealthStatus::Ready);
         assert!(
             system_health.lock().get_health_status().0,
             "the canary's verification is what restores readiness"
         );
 
-        worker.begin_engine_route_shutdown().await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
     }
 
-    #[derive(Default)]
-    struct LostEngineState {
-        lost: CancellationToken,
-        cleanup_calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl LostEngineState {
-        fn config() -> EngineConfig {
-            EngineConfig {
-                model: "lost-mock".to_string(),
-                ..EngineConfig::default()
-            }
-        }
-
-        fn cleanup(&self) {
-            self.cleanup_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-
-        async fn engine_lost(&self) -> DynamoError {
-            self.lost.cancelled().await;
-            DynamoError::builder()
-                .error_type(ErrorType::Backend(BackendError::EngineShutdown))
-                .message("synthetic engine loss")
-                .build()
-        }
-    }
-
-    async fn lost_engine_stops_the_worker(worker: Worker, engine: &LostEngineState) {
+    /// A process-local runtime, as the runner gives one to the worker.
+    async fn local_drt() -> DistributedRuntime {
         let runtime = dynamo_runtime::Runtime::from_current().unwrap();
         let config = dynamo_runtime::distributed::DistributedConfig::process_local();
-        let drt = DistributedRuntime::new(runtime, config).await.unwrap();
-        let query = DiscoveryQuery::Endpoint {
-            namespace: worker.config.namespace.clone(),
-            component: worker.config.component.clone(),
-            endpoint: worker.config.endpoint.clone(),
-        };
+        DistributedRuntime::new(runtime, config).await.unwrap()
+    }
+
+    /// The endpoint that a worker with the default settings serves on `drt`.
+    fn default_endpoint(drt: &DistributedRuntime) -> dynamo_runtime::component::Endpoint {
+        let config = WorkerConfig::default();
+        drt.namespace(&config.namespace)
+            .unwrap()
+            .component(&config.component)
+            .unwrap()
+            .endpoint(&config.endpoint)
+    }
+
+    /// The number of model cards of the endpoint in discovery.
+    async fn model_cards(endpoint: &dynamo_runtime::component::Endpoint) -> usize {
+        let endpoint_id = endpoint.id();
+        endpoint
+            .drt()
+            .discovery()
+            .list(DiscoveryQuery::EndpointModels {
+                namespace: endpoint_id.namespace,
+                component: endpoint_id.component,
+                endpoint: endpoint_id.name,
+            })
+            .await
+            .unwrap()
+            .len()
+    }
+
+    fn engine_loss() -> DynamoError {
+        err(
+            ErrorType::Backend(BackendError::EngineShutdown),
+            "synthetic engine loss",
+        )
+    }
+
+    /// A worker that runs on a process-local runtime, with its endpoint in
+    /// discovery.
+    struct RunningWorker {
+        fake: FakePlugin,
+        endpoint: dynamo_runtime::component::Endpoint,
+        /// The calls token of the connection of the worker.
+        calls: CancellationToken,
+        /// What the fake sees at the start of `close`.
+        closed: Arc<StdMutex<Option<CloseSeen>>>,
+        shutdown: CancellationToken,
+        run: tokio::task::JoinHandle<Result<(), DynamoError>>,
+    }
+
+    async fn running_worker() -> RunningWorker {
+        running_worker_with(WorkerConfig::default()).await
+    }
+
+    /// [`running_worker`] with worker settings that keep the default endpoint.
+    async fn running_worker_with(config: WorkerConfig) -> RunningWorker {
+        let fake = FakePlugin::new()
+            .with_entries([FakeEntry::tokens()
+                .describe(|description| description.model = "lost-mock".to_string())]);
+        let worker = fake_worker(&fake, config).await;
+        let calls = worker.connection.calls_token();
+        let closed = watch_close(&fake, &worker);
+        let drt = local_drt().await;
+        let endpoint = default_endpoint(&drt);
         let shutdown = CancellationToken::new();
-        let run = tokio::spawn(worker.run_with_drt(drt.clone(), shutdown.clone()));
+        let run = tokio::spawn(worker.run_with_drt(drt, shutdown.clone()));
         tokio::time::timeout(Duration::from_secs(30), async {
-            while drt
-                .discovery()
-                .list(query.clone())
-                .await
-                .unwrap()
-                .is_empty()
-            {
+            while serving_instances(&endpoint).await == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("worker registers its endpoint");
+        RunningWorker {
+            fake,
+            endpoint,
+            calls,
+            closed,
+            shutdown,
+            run,
+        }
+    }
 
-        engine.lost.cancel();
-        let error = tokio::time::timeout(Duration::from_secs(30), run)
+    /// Join the worker, with a time limit above the grace period of the
+    /// environment and the close.
+    async fn join_worker(
+        run: tokio::task::JoinHandle<Result<(), DynamoError>>,
+    ) -> Result<(), DynamoError> {
+        tokio::time::timeout(Duration::from_secs(30), run)
             .await
-            .expect("a lost engine stops the worker")
+            .expect("the worker must stop")
             .unwrap()
+    }
+
+    /// Run `test` with a short grace period, so that a test of the order of a
+    /// shutdown can see what comes before the grace period and what comes
+    /// after it. The variable is process-global, so each test that uses this
+    /// is serial.
+    async fn with_short_grace<F: std::future::Future>(test: F) -> F::Output {
+        temp_env::async_with_vars([(GRACE_PERIOD_ENV, Some("0.4"))], test).await
+    }
+
+    /// The grace period of [`with_short_grace`].
+    const SHORT_GRACE: Duration = Duration::from_millis(400);
+
+    /// A lost engine withdraws the serving worker, closes the connection, and
+    /// makes the worker return the engine's error.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn lost_engine_withdraws_the_worker_and_returns_its_error() {
+        let RunningWorker {
+            fake,
+            endpoint,
+            shutdown,
+            run,
+            ..
+        } = running_worker().await;
+
+        fake.lose(engine_loss());
+        let error = join_worker(run)
+            .await
             .expect_err("a lost engine fails the worker");
         assert_eq!(
             error.error_type(),
@@ -6515,96 +4504,453 @@ mod handoff_and_lifecycle_tests {
             error.to_string().contains("synthetic engine loss"),
             "{error}"
         );
-        assert!(
-            drt.discovery().list(query).await.unwrap().is_empty(),
+        assert_eq!(
+            serving_instances(&endpoint).await,
+            0,
             "a lost engine must leave no endpoint"
         );
-        assert_eq!(
-            engine
-                .cleanup_calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        assert_eq!(fake.closes(), 1);
         assert!(shutdown.is_cancelled(), "engine loss uses the SIGTERM path");
     }
 
-    /// A lost engine withdraws the serving worker, runs cleanup, and makes the
-    /// worker return the engine's error.
+    /// The loss sequence of a serving worker, in order: withdraw, fire the
+    /// calls token, the grace period, `close`, then the error of the loss to
+    /// the caller.
     #[tokio::test]
     #[serial_test::serial]
-    async fn lost_engine_withdraws_the_worker_and_returns_its_error() {
-        struct LostEngine(Arc<LostEngineState>);
+    async fn the_loss_sequence_withdraws_ends_the_calls_waits_and_closes() {
+        with_short_grace(async {
+            let RunningWorker {
+                fake,
+                endpoint,
+                calls,
+                closed,
+                run,
+                ..
+            } = running_worker().await;
+            // What discovery and the fake hold when the calls token fires.
+            let at_calls_token = tokio::spawn({
+                let (fake, endpoint, calls) = (fake.clone(), endpoint.clone(), calls.clone());
+                async move {
+                    calls.cancelled().await;
+                    let fired_at = tokio::time::Instant::now();
+                    (fired_at, serving_instances(&endpoint).await, fake.closes())
+                }
+            });
 
-        #[async_trait]
-        impl LLMEngine for LostEngine {
-            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-                Ok(LostEngineState::config())
-            }
+            fake.lose(engine_loss());
+            let error = join_worker(run)
+                .await
+                .expect_err("a lost engine fails the worker");
 
-            async fn generate(
-                &self,
-                _request: PreprocessedRequest,
-                _ctx: crate::engine::GenerateContext,
-            ) -> Result<
-                BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
-                DynamoError,
-            > {
-                unreachable!("not used in engine-loss tests")
-            }
-
-            async fn cleanup(&self) -> Result<(), DynamoError> {
-                self.0.cleanup();
-                Ok(())
-            }
-
-            async fn engine_lost(&self) -> DynamoError {
-                self.0.engine_lost().await
-            }
-        }
-
-        let state = Arc::new(LostEngineState::default());
-        let worker = Worker::new(Arc::new(LostEngine(state.clone())), WorkerConfig::default());
-        lost_engine_stops_the_worker(worker, &state).await;
+            let (fired_at, instances, closes) = join(at_calls_token, "the token watch").await;
+            assert_eq!(
+                instances, 0,
+                "the endpoint must leave discovery before the open calls end"
+            );
+            assert_eq!(closes, 0, "the open calls must end before `close`");
+            let closed = closed.lock().unwrap().expect("`close` must run");
+            assert!(closed.calls_token_fired);
+            // The watch reads the clock a moment after the token fired.
+            assert!(
+                closed.at - fired_at >= SHORT_GRACE - Duration::from_millis(100),
+                "the grace period must come between the end of the calls and `close`: {:?}",
+                closed.at - fired_at
+            );
+            assert_eq!(fake.order(), ["connect", "close"]);
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::EngineShutdown)
+            );
+            assert!(
+                error.to_string().contains("synthetic engine loss"),
+                "{error}"
+            );
+        })
+        .await;
     }
 
+    /// A lost connection ends an open call at once: after the withdraw,
+    /// before the grace period ends and before `close`. The call goes through
+    /// the local engine that the canary of the operator gives the endpoint:
+    /// the call wrapper of the request plane with a JSON surface.
     #[tokio::test]
     #[serial_test::serial]
-    async fn lost_raw_engine_withdraws_the_worker_and_returns_its_error() {
-        struct LostRawEngine(Arc<LostEngineState>);
+    async fn a_lost_connection_ends_an_open_call_before_close() {
+        use dynamo_runtime::pipeline::Context;
+        use futures::StreamExt;
 
-        #[async_trait]
-        impl RawEngine for LostRawEngine {
-            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-                Ok(LostEngineState::config())
+        with_short_grace(async {
+            let config = WorkerConfig {
+                health_check_payload: Some(serde_json::json!({"token_ids": [1]})),
+                ..WorkerConfig::default()
+            };
+            let RunningWorker {
+                fake,
+                endpoint,
+                run,
+                ..
+            } = running_worker_with(config).await;
+            fake.hold_calls();
+            let engine = endpoint
+                .drt()
+                .local_endpoint_registry()
+                .get(endpoint.name())
+                .expect("the canary must give the endpoint a local engine");
+            let mut stream = engine
+                .generate(Context::new(serde_json::json!({"token_ids": [1, 2, 3]})))
+                .await
+                .expect("the call must start");
+            assert!(
+                futures::poll!(stream.next()).is_pending(),
+                "the engine holds the call open"
+            );
+
+            fake.lose(engine_loss());
+            let item = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("the open call must end")
+                .expect("the open call must end with an item");
+            let error = item.error.expect("the open call must end with an error");
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::EngineShutdown)
+            );
+            assert_eq!(fake.closes(), 0, "the open call must end before `close`");
+            assert_eq!(
+                serving_instances(&endpoint).await,
+                0,
+                "the endpoint must leave discovery before the open calls end"
+            );
+
+            join_worker(run)
+                .await
+                .expect_err("a lost engine fails the worker");
+            assert_eq!(fake.closes(), 1);
+        })
+        .await;
+    }
+
+    /// The stop sequence of a serving worker, in order: withdraw, the grace
+    /// period, `close` (which fires the calls token), then `Ok`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_stop_sequence_withdraws_waits_and_closes() {
+        with_short_grace(async {
+            let RunningWorker {
+                fake,
+                endpoint,
+                calls,
+                closed,
+                shutdown,
+                run,
+            } = running_worker().await;
+
+            let stopped_at = tokio::time::Instant::now();
+            shutdown.cancel();
+            wait_for_serving_instances(&endpoint, 0).await;
+            assert!(
+                !calls.is_cancelled(),
+                "an open call must run on through the grace period"
+            );
+            assert_eq!(fake.closes(), 0, "`close` must come after the grace period");
+
+            join_worker(run).await.expect("a stop is not a failure");
+
+            let closed = closed.lock().unwrap().expect("`close` must run");
+            assert!(
+                closed.calls_token_fired,
+                "the calls token must fire before `close` of the plugin"
+            );
+            assert!(
+                closed.at - stopped_at >= SHORT_GRACE,
+                "`close` must come after the grace period: {:?}",
+                closed.at - stopped_at
+            );
+            assert_eq!(fake.order(), ["connect", "close"]);
+        })
+        .await;
+    }
+
+    /// How a stop and a loss meet.
+    #[derive(Clone, Copy, Debug)]
+    enum Meet {
+        /// The connection is lost in the grace period of a stop.
+        LossInTheStop,
+        /// A stop comes in the grace period of a loss.
+        StopInTheLoss,
+        /// The two come before the worker reads one of them.
+        Together,
+    }
+
+    /// `close` runs one time when a stop and a loss meet. A stop that came
+    /// first stays a stop; a loss that came first gives its error.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn close_runs_one_time_when_a_stop_and_a_loss_meet() {
+        with_short_grace(async {
+            for meet in [Meet::LossInTheStop, Meet::StopInTheLoss, Meet::Together] {
+                let RunningWorker {
+                    fake,
+                    endpoint,
+                    shutdown,
+                    run,
+                    ..
+                } = running_worker().await;
+
+                match meet {
+                    Meet::LossInTheStop => {
+                        shutdown.cancel();
+                        wait_for_serving_instances(&endpoint, 0).await;
+                        fake.lose(engine_loss());
+                    }
+                    Meet::StopInTheLoss => {
+                        fake.lose(engine_loss());
+                        wait_for_serving_instances(&endpoint, 0).await;
+                        shutdown.cancel();
+                    }
+                    Meet::Together => {
+                        fake.lose(engine_loss());
+                        shutdown.cancel();
+                    }
+                }
+                let result = join_worker(run).await;
+
+                match meet {
+                    Meet::LossInTheStop | Meet::Together => {
+                        result.unwrap_or_else(|error| panic!("{meet:?}: a stop failed: {error}"))
+                    }
+                    Meet::StopInTheLoss => {
+                        let error = result.expect_err("a loss that came first fails the worker");
+                        assert!(
+                            error.to_string().contains("synthetic engine loss"),
+                            "{error}"
+                        );
+                    }
+                }
+                assert_eq!(fake.closes(), 1, "{meet:?}");
+                assert_eq!(fake.order(), ["connect", "close"], "{meet:?}");
+                assert_eq!(serving_instances(&endpoint).await, 0, "{meet:?}");
             }
+        })
+        .await;
+    }
 
-            async fn generate(
-                &self,
-                _request: serde_json::Value,
-                _ctx: crate::engine::GenerateContext,
-            ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
-            {
-                unreachable!("not used in engine-loss tests")
-            }
+    /// A stop that comes before the worker serves publishes nothing, and the
+    /// worker still closes the connection that it holds, one time.
+    #[tokio::test]
+    async fn a_shutdown_before_the_worker_serves_closes_the_connection_one_time() {
+        let fake = FakePlugin::new();
+        let worker = fake_worker(&fake, WorkerConfig::default()).await;
+        let drt = local_drt().await;
+        let endpoint = default_endpoint(&drt);
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
 
-            async fn cleanup(&self) -> Result<(), DynamoError> {
-                self.0.cleanup();
-                Ok(())
-            }
+        tokio::time::timeout(Duration::from_secs(5), worker.run_with_drt(drt, shutdown))
+            .await
+            .expect("the worker must stop")
+            .expect("a stop before the worker serves is not a failure");
 
-            async fn engine_lost(&self) -> DynamoError {
-                self.0.engine_lost().await
-            }
-        }
+        assert_eq!(fake.closes(), 1);
+        assert_eq!(serving_instances(&endpoint).await, 0);
+        assert_eq!(model_cards(&endpoint).await, 0);
+    }
 
-        let state = Arc::new(LostEngineState::default());
+    /// A setting that the worker cannot serve fails before anything is
+    /// published, and the worker still closes the connection, one time.
+    #[tokio::test]
+    async fn a_worker_that_cannot_serve_its_settings_publishes_nothing_and_closes_one_time() {
+        let fake = FakePlugin::new();
         let config = WorkerConfig {
-            model_input: ModelInput::Text,
-            endpoint_types: "images".to_string(),
+            disaggregation_mode: DisaggregationMode::Decode,
+            route_to_encoder: true,
             ..WorkerConfig::default()
         };
-        let worker = Worker::new_raw(Arc::new(LostRawEngine(state.clone())), config);
-        lost_engine_stops_the_worker(worker, &state).await;
+        let worker = fake_worker(&fake, config).await;
+        let drt = local_drt().await;
+        let endpoint = default_endpoint(&drt);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.run_with_drt(drt, CancellationToken::new()),
+        )
+        .await
+        .expect("the worker must stop")
+        .expect_err("the worker must refuse the setting");
+
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert_eq!(fake.closes(), 1);
+        assert_eq!(serving_instances(&endpoint).await, 0);
+        assert_eq!(model_cards(&endpoint).await, 0);
+    }
+
+    /// An entry that is not ready when the worker starts gets its model card
+    /// and no placement before the first `true`, and the worker does not say
+    /// that it is ready until then.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_entry_that_is_not_ready_at_the_start_gets_its_card_and_no_placement() {
+        with_each_health_route_shape(|| {
+            temp_env::async_with_vars(
+                [(GRACE_PERIOD_ENV, Some("0"))],
+                not_ready_at_the_start_case(),
+            )
+        })
+        .await;
+    }
+
+    async fn not_ready_at_the_start_case() {
+        let endpoint = test_local_endpoint().await;
+        let system_health = endpoint.drt().system_health();
+        let (ready, readiness) = tokio::sync::watch::channel(false);
+        let fake = FakePlugin::new().with_entries([FakeEntry::tokens().with_readiness(readiness)]);
+        let mut worker = fake_worker(&fake, WorkerConfig::default()).await;
+        // Records each discovery call of the hold.
+        let gate = install_gate(&worker, Vec::new()).await;
+        let mutation = worker.engine_route_mutation.clone();
+        let shutdown = CancellationToken::new();
+        let serve = tokio::spawn({
+            let (endpoint, shutdown) = (endpoint.clone(), shutdown.clone());
+            async move { worker.serve_with_orchestrator(endpoint, shutdown).await }
+        });
+
+        // The runtime registers the endpoint when it starts it; the first pass
+        // of the hold withdraws it before the worker says that it is ready.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while gate.attempts() != [false] {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first pass must withdraw the endpoint");
+        // Wait behind the first pass for the discovery lock.
+        drop(mutation.lock().await);
+        assert_eq!(
+            serving_instances(&endpoint).await,
+            0,
+            "an entry that is not ready must have no placement"
+        );
+        assert_eq!(model_cards(&endpoint).await, 1, "the model card must stay");
+        assert!(
+            !system_health.lock().get_health_status().0,
+            "a worker with no placement must not report ready"
+        );
+
+        ready.send_replace(true);
+        wait_for_serving_instances(&endpoint, 1).await;
+        assert!(
+            health_reaches(&system_health, true).await,
+            "the first true must make the worker ready"
+        );
+        assert_eq!(gate.attempts(), [false, true]);
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(120), serve)
+            .await
+            .expect("serve loop must finish after shutdown")
+            .unwrap()
+            .expect("a stop is not a failure");
+        assert_eq!(fake.closes(), 1);
+    }
+
+    /// A stop that arrives while the first pass of the hold waits for
+    /// discovery ends that pass: the worker does not wait for a discovery
+    /// call that does not return, it never says that it is ready, and it
+    /// closes the connection one time.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stop_ends_the_first_pass_of_the_hold() {
+        temp_env::async_with_vars([(GRACE_PERIOD_ENV, Some("0"))], async {
+            let endpoint = test_local_endpoint().await;
+            let system_health = endpoint.drt().system_health();
+            let (_ready, readiness) = tokio::sync::watch::channel(false);
+            let fake =
+                FakePlugin::new().with_entries([FakeEntry::tokens().with_readiness(readiness)]);
+            let mut worker = fake_worker(&fake, WorkerConfig::default()).await;
+            // The withdraw of the first pass reaches the gate and does not return.
+            let (step, entered, _release) = hold();
+            let gate = install_gate(&worker, vec![step]).await;
+            let shutdown = CancellationToken::new();
+            let serve = tokio::spawn({
+                let (endpoint, shutdown) = (endpoint.clone(), shutdown.clone());
+                async move { worker.serve_with_orchestrator(endpoint, shutdown).await }
+            });
+            wait_entered(&entered).await;
+            assert!(!serve.is_finished());
+
+            shutdown.cancel();
+            join(serve, "the worker")
+                .await
+                .expect("a stop is not a failure");
+
+            assert_eq!(gate.attempts(), [false], "the hold made no other call");
+            assert_eq!(serving_instances(&endpoint).await, 0);
+            assert!(
+                !system_health.lock().get_health_status().0,
+                "a worker that stops in its first pass must not report ready"
+            );
+            assert_eq!(fake.closes(), 1);
+        })
+        .await;
+    }
+
+    /// The sender of the readiness of an entry can go away while the worker
+    /// serves: the last value stays in force, and the worker serves on.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_dropped_readiness_sender_leaves_the_serving_worker_as_it_is() {
+        temp_env::async_with_vars([(GRACE_PERIOD_ENV, Some("0"))], async {
+            for last_value in [true, false] {
+                let endpoint = test_local_endpoint().await;
+                let system_health = endpoint.drt().system_health();
+                let (ready, readiness) = tokio::sync::watch::channel(true);
+                let fake =
+                    FakePlugin::new().with_entries([FakeEntry::tokens().with_readiness(readiness)]);
+                let mut worker = fake_worker(&fake, WorkerConfig::default()).await;
+                let mutation = worker.engine_route_mutation.clone();
+                let shutdown = CancellationToken::new();
+                let serve = tokio::spawn({
+                    let (endpoint, shutdown) = (endpoint.clone(), shutdown.clone());
+                    async move { worker.serve_with_orchestrator(endpoint, shutdown).await }
+                });
+                wait_for_serving_instances(&endpoint, 1).await;
+                assert!(health_reaches(&system_health, true).await);
+                let placed = usize::from(last_value);
+                if !last_value {
+                    ready.send_replace(false);
+                    wait_for_serving_instances(&endpoint, 0).await;
+                    assert!(health_reaches(&system_health, false).await);
+                }
+
+                drop(ready);
+                // Let the follower see that the sender is gone, then wait
+                // behind it for the discovery lock.
+                yield_to_others().await;
+                drop(mutation.lock().await);
+
+                assert_eq!(serving_instances(&endpoint).await, placed, "{last_value}");
+                assert_eq!(
+                    system_health.lock().get_health_status().0,
+                    last_value,
+                    "the health of the worker must stay as the last value left it"
+                );
+                assert!(!serve.is_finished(), "the worker must serve on");
+                assert_eq!(fake.closes(), 0);
+
+                shutdown.cancel();
+                tokio::time::timeout(Duration::from_secs(120), serve)
+                    .await
+                    .expect("serve loop must finish after shutdown")
+                    .unwrap()
+                    .expect("a stop is not a failure");
+                assert_eq!(fake.closes(), 1);
+            }
+        })
+        .await;
     }
 
     /// Ensures a payload-free Rust backend publishes readiness while it is
@@ -6616,17 +4962,12 @@ mod handoff_and_lifecycle_tests {
     }
 
     async fn shutdown_returns_the_serving_worker_to_not_ready_case() {
-        let (endpoint, system_health, mut worker, engine_config) =
-            payload_free_serving_worker().await;
+        let (endpoint, system_health, mut worker) = payload_free_serving_worker().await;
 
         let shutdown = CancellationToken::new();
         let serve = tokio::spawn({
             let shutdown = shutdown.clone();
-            async move {
-                worker
-                    .serve_with_orchestrator(&engine_config, endpoint, shutdown)
-                    .await
-            }
+            async move { worker.serve_with_orchestrator(endpoint, shutdown).await }
         });
 
         let became_ready = health_reaches(&system_health, true).await;
@@ -6671,8 +5012,7 @@ mod handoff_and_lifecycle_tests {
     }
 
     async fn the_health_route_follows_the_serving_worker_case() {
-        let (endpoint, _system_health, mut worker, engine_config) =
-            payload_free_serving_worker().await;
+        let (endpoint, _system_health, mut worker) = payload_free_serving_worker().await;
         let health_url = {
             let server = endpoint
                 .drt()
@@ -6691,11 +5031,7 @@ mod handoff_and_lifecycle_tests {
         let shutdown = CancellationToken::new();
         let serve = tokio::spawn({
             let shutdown = shutdown.clone();
-            async move {
-                worker
-                    .serve_with_orchestrator(&engine_config, endpoint, shutdown)
-                    .await
-            }
+            async move { worker.serve_with_orchestrator(endpoint, shutdown).await }
         });
 
         let served_ready = health_route_reaches(&client, &health_url, 200).await;
@@ -6712,32 +5048,6 @@ mod handoff_and_lifecycle_tests {
             (503, "notready".to_string()),
             "health route must fail the probe again after the shutdown path runs"
         );
-    }
-
-    #[cfg(feature = "integration")]
-    #[tokio::test]
-    async fn engine_update_cannot_replace_model_taint_route() {
-        let endpoint = test_endpoint().await;
-        let (engine, _) = HandoffMockEngine::new(
-            false,
-            Vec::new(),
-            vec!["load_lora".to_string(), "model_taints".to_string()],
-        );
-        let worker = Worker::new(engine, WorkerConfig::default());
-
-        let error = worker.register_engine_updates(&endpoint).await.unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("conflicts with reserved Dynamo route")
-        );
-        let routes = endpoint.drt().engine_routes();
-        assert!(
-            routes.get("update/load_lora").is_none(),
-            "validation must happen before any engine update is registered"
-        );
-        assert!(routes.get(MODEL_TAINT_UPDATE_ROUTE).is_none());
     }
 
     #[cfg(feature = "integration")]
@@ -6764,7 +5074,7 @@ mod handoff_and_lifecycle_tests {
             .await
             .unwrap();
 
-        let worker = Worker::new(Arc::new(DefaultsEngine), WorkerConfig::default());
+        let worker = fake_worker(&FakePlugin::new(), WorkerConfig::default()).await;
         worker.register_model_taint_update_route(&endpoint);
         worker.activate_engine_routes().await;
         let callback = endpoint
@@ -6800,43 +5110,5 @@ mod handoff_and_lifecycle_tests {
         assert!(taints.contains(&serde_json::json!("capacity/fast")));
         assert!(taints.contains(&serde_json::json!("dynamo.topology/zone=west")));
         assert!(!taints.contains(&serde_json::json!("old")));
-    }
-
-    /// A failing `on_endpoint_ready` aborts startup: the `?` in
-    /// `serve_with_orchestrator` propagates the error before
-    /// `register_engine_controls`/`register_engine_updates` run, so nothing is
-    /// registered.
-    #[cfg(feature = "integration")]
-    #[tokio::test]
-    async fn failed_handoff_is_fatal_and_skips_registration() {
-        let endpoint = test_endpoint().await;
-        let (engine, log) = HandoffMockEngine::new(
-            true,
-            vec!["start_profile".to_string()],
-            vec!["load_lora".to_string()],
-        );
-        let worker = Worker::new(engine, WorkerConfig::default());
-
-        let result = worker.engine.on_endpoint_ready(endpoint.clone()).await;
-        assert!(result.is_err(), "failed handoff must surface as an error");
-
-        // Production code returns here via `?`; we do NOT call
-        // register_engine_controls/register_engine_updates. Confirm nothing
-        // was registered.
-        let recorded = log.lock().unwrap().clone();
-        assert_eq!(recorded, vec!["on_endpoint_ready"]);
-        let routes = endpoint.drt().engine_routes();
-        assert!(
-            routes.get("control/start_profile").is_none(),
-            "no controls should be registered after a fatal handoff"
-        );
-        assert!(
-            routes.get("update/load_lora").is_none(),
-            "no updates should be registered after a fatal handoff"
-        );
-        assert!(
-            routes.get(MODEL_TAINT_UPDATE_ROUTE).is_none(),
-            "model taint updates must not be registered after a fatal handoff"
-        );
     }
 }

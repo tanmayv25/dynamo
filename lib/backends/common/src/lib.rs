@@ -4,8 +4,9 @@
 //! Shared runtime glue for Rust LLM backends.
 //!
 //! Two-type abstraction: [`LLMEngine`] (the engine trait an author implements)
-//! and [`Worker`] (the runtime lifecycle owner), plus a [`run()`] helper called
-//! from each backend's `main.rs`.
+//! and [`Worker`] (the sidecar host for one entry of an engine connection). The
+//! runner of `dynamo-sidecar-common` makes the connection and gives its entry
+//! to the `Worker`; each backend's `main.rs` calls that runner.
 //!
 //! Engines work directly with [`PreprocessedRequest`] and [`LLMEngineOutput`]
 //! — the same types the rest of the Rust pipeline uses.
@@ -29,12 +30,14 @@ pub mod engine;
 pub mod error;
 pub mod experimental;
 pub mod first_token;
+pub mod host;
 pub mod kv_publisher;
+#[doc(hidden)]
+pub mod legacy;
 pub mod metrics;
 pub mod plugins;
 mod publisher;
 mod rl;
-pub mod run;
 pub mod snapshot_publisher;
 pub mod structural_tag;
 pub mod telemetry;
@@ -65,8 +68,8 @@ pub use engine::{
     TopLogprobs, chunk, usage,
 };
 pub use error::{BackendError, DynamoError, ErrorType};
+pub use legacy::EngineKind;
 pub use metrics::{ComponentGauges, EngineMetrics, LifecycleGauges};
 pub use rl::{RlAdminBaseUrl, RlWorkerMetadata};
-pub use run::{run, run_raw};
 pub use snapshot_publisher::SnapshotPublisher;
-pub use worker::{EngineKind, RuntimeConfig, Worker, WorkerConfig};
+pub use worker::{RuntimeConfig, Worker, WorkerConfig};

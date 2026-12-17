@@ -1712,3 +1712,319 @@ async fn sglang_node_listener_loss_withdraws_worker_and_fails_the_process() {
     .await
     .expect("process scenario exceeded its overall deadline");
 }
+
+/// A request through the worker ingress of the fake-plugin sidecar: the fake engine gives one
+/// token for each token that the request asks for, then a stop.
+async fn fake_plugin_serves(env: &Environment, router: &crate::process::Router, id: &str) {
+    bounded("the worker is in routing", async {
+        while router.selectable_worker_ids().is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let stream = bounded(
+        "Dynamo request ingress",
+        router.generate(env.request(id, 3)),
+    )
+    .await
+    .unwrap();
+    let outputs: Vec<_> = outputs(stream)
+        .await
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let tokens: Vec<u32> = outputs
+        .iter()
+        .flat_map(|output| &output.token_ids)
+        .copied()
+        .collect();
+    assert_eq!(tokens, [1, 2, 3]);
+    assert_eq!(
+        outputs
+            .last()
+            .and_then(|output| output.finish_reason.clone()),
+        Some(FinishReason::Stop)
+    );
+}
+
+#[tokio::test]
+async fn fake_plugin_withdrawn_readiness_leaves_routing_and_returns() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        withdrawn_readiness_leaves_routing_and_returns(RouterMode::RoundRobin),
+    )
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+#[tokio::test]
+async fn fake_plugin_withdrawn_readiness_leaves_kv_routing_and_returns() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        withdrawn_readiness_leaves_routing_and_returns(RouterMode::KV),
+    )
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+/// An entry whose readiness goes false (an engine that is paused, asleep or
+/// faulted, for example) leaves routing while the sidecar keeps running, and
+/// serves again once readiness returns. The model card stays, so the frontend
+/// answers 503 for the model meanwhile, not 404.
+async fn withdrawn_readiness_leaves_routing_and_returns(router_mode: RouterMode) {
+    let env = Environment::new().await;
+    let mut child = env.spawn_fake_plugin();
+    let router = env.ready("backend").await;
+    let frontend = Frontend::start_with_router_mode(&env, router_mode).await;
+    fake_plugin_serves(&env, &router, "before-withdrawal").await;
+
+    child.signal(libc::SIGUSR1);
+    bounded("withdrawn readiness leaves routing", async {
+        while !env.registrations("backend").await.is_empty()
+            || router.selectable_worker_ids().is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(env.cards().await.len(), 1, "the model card must stay");
+    // The frontend follows discovery through its own client, apart from
+    // `router`, so for a moment it may still route to the worker, which serves.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = bounded(
+                "HTTP request while withdrawn",
+                frontend.generate(&env.model, false).send(),
+            )
+            .await
+            .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            match status {
+                reqwest::StatusCode::SERVICE_UNAVAILABLE => break,
+                reqwest::StatusCode::OK => tokio::time::sleep(Duration::from_millis(50)).await,
+                _ => panic!("unexpected status {status} while withdrawn: {body}"),
+            }
+        }
+    })
+    .await
+    .expect("the frontend never answered 503 while the worker was withdrawn");
+    assert!(
+        child.is_running(),
+        "withdrawn readiness must not stop the sidecar\n{}",
+        child.logs()
+    );
+
+    child.signal(libc::SIGUSR2);
+    fake_plugin_serves(&env, &router, "after-readiness").await;
+    let response = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = bounded(
+                "HTTP request after readiness",
+                frontend.generate(&env.model, false).send(),
+            )
+            .await
+            .unwrap();
+            if response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                break response;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the frontend never routed to the returned worker");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    frontend.shutdown().await;
+    child.shutdown().await;
+    env.withdrawn("backend", &router).await;
+}
+
+/// Following readiness leaves engine loss as it was: a connection that is lost
+/// while withdrawn readiness holds the worker out of routing ends the sidecar
+/// with the error of the loss, and the process exits with 1.
+#[tokio::test]
+async fn fake_plugin_engine_loss_after_withdrawn_readiness_fails_the_process() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let env = Environment::new().await;
+        let mut child = env.spawn_fake_plugin();
+        let router = env.ready("backend").await;
+        child.signal(libc::SIGUSR1);
+        bounded("withdrawn readiness leaves discovery", async {
+            while !env.registrations("backend").await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(child.is_running(), "{}", child.logs());
+
+        child.signal(libc::SIGHUP);
+        // 1 is the engine-loss error; a forced shutdown (exit 911) would read 143.
+        assert_eq!(child.exit().await.code(), Some(1), "{}", child.logs());
+        assert!(
+            child.logs().contains("the fake engine is lost"),
+            "{}",
+            child.logs()
+        );
+        env.withdrawn("backend", &router).await;
+    })
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+/// The canary of the operator: with the health check on and
+/// `DYN_HEALTH_CHECK_PAYLOAD` set, the runtime sends the payload through the
+/// worker to the engine when the endpoint is idle, the capability report says
+/// that the canary is on, and the system `/health` endpoint is ready. The test
+/// sends no request of its own.
+#[tokio::test]
+async fn sglang_operator_canary_reaches_the_engine_and_health_is_ready() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let env = Environment::new().await;
+        let mut peer = sglang::Fixture::start(
+            Controller::default(),
+            FixtureConfig {
+                model: env.model.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let payload = json!({
+            "model": env.model,
+            "token_ids": [11, 22, 33, 44],
+            "stop_conditions": {"max_tokens": 2},
+        })
+        .to_string();
+        let mut child = env.spawn_with_environment::<sglang::Fixture>(
+            &peer.endpoint(),
+            DisaggregationMode::Aggregated,
+            5,
+            &[
+                ("DYN_HEALTH_CHECK_ENABLED", "true"),
+                ("DYN_HEALTH_CHECK_PAYLOAD", &payload),
+                // The shortest idle time before a canary.
+                ("DYN_CANARY_WAIT_TIME", "1"),
+                // The runtime logs a canary that the engine answered at this level.
+                ("DYN_LOG", "info,dynamo_runtime::health_check=debug"),
+            ],
+        );
+        let router = env.ready("backend").await;
+
+        let reports = child.log_events("capability report");
+        assert_eq!(reports.len(), 1, "{}", child.logs());
+        let functions: Value =
+            serde_json::from_str(reports[0]["functions"].as_str().expect("the functions")).unwrap();
+        assert_eq!(
+            functions["canary"], "on: the payload of the operator",
+            "{functions}"
+        );
+
+        bounded("the canary reaches the engine", async {
+            while peer.received().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        bounded("the engine answers the canary", async {
+            while !child.logs().contains("Health check successful for") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        for failed in [
+            "Health check error response",
+            "Health check got no response",
+            "Health check request failed",
+        ] {
+            assert!(!child.logs().contains(failed), "{}", child.logs());
+        }
+
+        let address = child.system_address().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = bounded(
+            "system health request",
+            client.get(format!("http://{address}/health")).send(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let health: Value = response.json().await.unwrap();
+        assert_eq!(health["status"], "ready", "{health}");
+
+        child.shutdown().await;
+        env.withdrawn("backend", &router).await;
+        peer.shutdown().await;
+    })
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+/// The SGLang sidecar writes the capability report of its one entry to its
+/// log, one time: what the sidecar host does for the entry, and what it does
+/// not do with the reason.
+#[tokio::test]
+async fn sglang_capability_report_is_in_the_log() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let env = Environment::new().await;
+        let mut peer = sglang::Fixture::start(
+            Controller::default(),
+            FixtureConfig {
+                model: env.model.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut child =
+            env.spawn::<sglang::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
+        let router = env.ready("backend").await;
+
+        let reports = child.log_events("capability report");
+        assert_eq!(reports.len(), 1, "{}", child.logs());
+        let report = &reports[0];
+        let (instance_id, _) = env.worker_cards().await.pop().expect("the model card");
+        for (field, value) in [
+            ("engine", json!("sglang")),
+            ("instance_id", json!(instance_id)),
+            ("host", json!("sidecar")),
+            ("endpoint", json!("generate")),
+            ("model", json!(env.model)),
+            ("payload", json!("tokens")),
+            ("role", json!("agg")),
+            ("shapes", json!("one-in, many-out")),
+            ("entry", json!("on")),
+            ("operations", json!("[]")),
+            ("warnings", json!("[]")),
+        ] {
+            assert_eq!(report[field], value, "{field}: {report}");
+        }
+        let functions: Value =
+            serde_json::from_str(report["functions"].as_str().expect("the functions")).unwrap();
+        assert_eq!(
+            functions,
+            json!({
+                "tokens_payload": "on",
+                "frames_payload": "off: not built on this branch",
+                "json_payload": "off: not built on this branch",
+                "connect_again": "on: by a restart of the process",
+                "hold": "off: the entry has no readiness signal",
+                "kv_events_zmq": "on",
+                "kv_events_pushed": "off: the entry has no pushed KV event source",
+                "load": "off: the entry has no load source; the host counts the calls in flight",
+                "canary": "off: the entry has no canary",
+                "controls": "off: the entry has no controls",
+                "lora_cards": "off: the entry has no LoRA list",
+                "lora_load_stock_vllm": "off: not built on this branch",
+                "admission_gate": "on",
+                "no_entries": "off: not built on this branch",
+                "drain": "on: the grace period",
+                "shared_state": "on: for token requests",
+            }),
+            "{report}"
+        );
+
+        child.shutdown().await;
+        env.withdrawn("backend", &router).await;
+        peer.shutdown().await;
+    })
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}

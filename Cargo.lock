@@ -3405,6 +3405,7 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-mocker",
  "dynamo-runtime",
+ "dynamo-sidecar-common",
  "futures",
  "rand 0.9.4",
  "serde_json",
@@ -4053,6 +4054,10 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-sglang",
  "dynamo-sidecar-common",
+ "reqwest 0.12.28",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -4064,13 +4069,13 @@ dependencies = [
  "clap",
  "dynamo-backend-common",
  "dynamo-runtime",
- "futures",
  "serial_test",
  "temp-env",
  "tikv-jemallocator",
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4096,6 +4101,7 @@ dependencies = [
  "dynamo-sglang",
  "dynamo-sglang-mocker",
  "dynamo-sglang-sidecar",
+ "dynamo-sidecar-common",
  "dynamo-state-sync",
  "futures",
  "libc",

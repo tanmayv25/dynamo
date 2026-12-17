@@ -9,9 +9,9 @@
 use std::time::Duration;
 
 use dynamo_backend_common::DisaggregationMode;
+use dynamo_backend_common::connection::{EngineParameters, HostKind};
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec, serve_direct_engines};
-use dynamo_backend_common::plugins::host::{self, EnginePluginRegistryHostExt};
-use dynamo_backend_common::plugins::{EngineHost, EngineParameters};
+use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::pipeline::RouterMode;
 use dynamo_sidecar_testkit::{bounded, control::Controller};
@@ -66,19 +66,20 @@ async fn direct_frontend(env: &Environment, engines: &[&Engine], mode: RouterMod
             url: engine.fixture.endpoint(),
         })
         .collect();
-    let engine = dynamo_engine_plugins::engine_plugin_registry()
-        .resolve(
-            EngineHost::Direct,
-            dynamo_sglang::plugin::ENGINE_TYPE,
-            &EngineParameters::empty(),
-        )
+    let engine_type = dynamo_sglang::plugin::ENGINE_TYPE;
+    let parameters = EngineParameters::empty();
+    let plugin = dynamo_engine_plugins::engine_plugin_registry()
+        .resolve(HostKind::Direct, engine_type, &parameters)
         .unwrap();
     bounded(
         "direct engine startup",
         serve_direct_engines(
             &env.runtime,
             specs,
-            host::direct_engine_factory(engine, options),
+            plugin,
+            engine_type,
+            parameters,
+            options,
         ),
     )
     .await

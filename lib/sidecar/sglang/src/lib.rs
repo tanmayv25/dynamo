@@ -5,15 +5,20 @@
 //!
 //! Hosts [`dynamo_sglang::SglangEngine`] in a Dynamo worker beside an
 //! out-of-process SGLang engine: it parses the sidecar's command line into
-//! [`dynamo_sglang::SglangEngineOptions`], and builds the engine with the
-//! `sglang` plugin's factory, with those settings as its parameters, once the
-//! shared sidecar runner has started probes and connected the runtime.
+//! [`dynamo_sglang::SglangEngineOptions`], and gives the shared sidecar runner
+//! a plugin over the `sglang` plugin's factory, with those settings as its
+//! parameters. The runner starts probes and connects the runtime, then calls
+//! `connect` of the plugin, which builds and starts the engine.
 //!
 //! With `--disaggregation-mode encode` the sidecar instead fronts SGLang's
 //! native HTTP encoder (`--encoder-only`) as a Dynamo encode worker, and
 //! `--grpc-endpoint` names the encoder's HTTP listener.
 
+use std::sync::Arc;
+
 use clap::{CommandFactory, FromArgMatches};
+use dynamo_backend_common::connection::{EngineTarget, HostKind};
+use dynamo_backend_common::legacy::LegacyPlugin;
 use dynamo_sglang::plugin::{self, SglangParameters};
 use dynamo_sidecar_common::SidecarStartupError;
 
@@ -47,11 +52,18 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     let options = args.engine_options();
     options.validate().map_err(SidecarStartupError::from)?;
     let factory = plugin::engine_factory(SglangParameters::from_options(&options));
-    dynamo_sidecar_common::run_engine(dynamo_sidecar_common::engine_bootstrap(
-        factory,
-        options.endpoint.as_str(),
-        options.worker,
-    ))
+    // The same hosts as the `sglang` engine type: one factory builds for the two.
+    let plugin = LegacyPlugin::new([HostKind::Direct, HostKind::Sidecar], factory);
+    let runtime = options.worker.runtime.clone();
+    let startup_deadline = options.transport.startup_deadline;
+    let target = EngineTarget::new(options.endpoint.as_str(), HostKind::Sidecar, options.worker);
+    dynamo_sidecar_common::run(
+        Arc::new(plugin),
+        plugin::ENGINE_TYPE,
+        target,
+        runtime,
+        startup_deadline,
+    )
 }
 
 #[cfg(test)]

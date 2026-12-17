@@ -20,8 +20,10 @@ futures = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-# The SGLang fixture parses the sidecar's command line.
+# The SGLang fixture and the fake-plugin sidecar (`examples/`) parse a sidecar's command line.
 clap = { version = "4", features = ["derive", "env"] }
+# The fake-plugin sidecar runs on the runner of the sidecars.
+dynamo-sidecar-common = { workspace = true }
 # `tonic-v14`: the fixtures read the engines' prost 0.14 `Struct` payloads as JSON.
 dynamo-backend-common = { workspace = true, features = ["testing", "tonic-v14"] }
 dynamo-mocker = { workspace = true }

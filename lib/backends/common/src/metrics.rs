@@ -18,7 +18,6 @@ use dynamo_runtime::metrics::{
     MetricsHierarchy, PrometheusExpositionFormatCallback, create_metric, prometheus_names::labels,
 };
 
-use crate::engine::EngineConfig;
 use crate::error::{BackendError, DynamoError, ErrorType};
 
 /// Metrics handle passed to [`LLMEngine::setup_metrics`](crate::LLMEngine::setup_metrics).
@@ -43,17 +42,14 @@ impl EngineMetrics {
         }
     }
 
-    /// Wrap a hierarchy plus model identity from [`EngineConfig`].
-    pub fn with_engine_config<H>(hierarchy: H, engine_config: &EngineConfig) -> Self
+    /// Wrap a hierarchy plus a model identity: the model id, and the served
+    /// name that the engine reports, if it reports one.
+    pub fn with_model<H>(hierarchy: H, model: &str, served_model_name: Option<&str>) -> Self
     where
         H: MetricsHierarchy + 'static,
     {
         let arc: Arc<dyn MetricsHierarchy> = Arc::new(hierarchy);
-        let labels = compute_auto_labels(
-            &*arc,
-            Some(&engine_config.model),
-            engine_config.served_model_name.as_deref(),
-        );
+        let labels = compute_auto_labels(&*arc, Some(model), served_model_name);
         Self {
             hierarchy: arc,
             auto_labels: Arc::new(labels),
@@ -119,7 +115,7 @@ pub struct LifecycleGauges {
 
 impl LifecycleGauges {
     /// Construct + register the three lifecycle gauges. `model_load_time`
-    /// is seeded with the measured `engine.start()` elapsed; cleanup and
+    /// is seeded with the time that `connect` took; cleanup and
     /// drain start at 0 and are populated during shutdown.
     pub fn new(metrics: &EngineMetrics, model_load_time_seconds: f64) -> Result<Self, DynamoError> {
         let labels = const_labels(metrics);
@@ -151,13 +147,13 @@ impl LifecycleGauges {
     }
 
     /// Record cleanup latency. `Worker` calls this exactly once during
-    /// shutdown after `engine.cleanup()` returns.
+    /// shutdown after `close` of the connection returns.
     pub fn observe_cleanup_time(&self, seconds: f64) {
         self.cleanup_time_seconds.set(seconds);
     }
 
     /// Record drain latency. `Worker` calls this exactly once during
-    /// graceful shutdown after the `engine.is_quiescent()` drain loop returns.
+    /// graceful shutdown after the prefill drain wait returns.
     pub fn observe_drain_time(&self, seconds: f64) {
         self.drain_time_seconds.set(seconds);
     }
@@ -325,15 +321,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn with_engine_config_populates_model_labels() {
-        let config = EngineConfig {
-            model: "/local/path/qwen".to_string(),
-            served_model_name: Some("qwen3-0.6b".to_string()),
-            ..Default::default()
-        };
-        let labels = EngineMetrics::with_engine_config(TestHierarchy::new(), &config)
-            .auto_labels()
-            .clone();
+    fn with_model_populates_model_labels() {
+        let labels =
+            EngineMetrics::with_model(TestHierarchy::new(), "/local/path/qwen", Some("qwen3-0.6b"))
+                .auto_labels()
+                .clone();
         assert_eq!(labels.get("model").unwrap(), "/local/path/qwen");
         // served_model_name wins over model for the `model_name` label.
         assert_eq!(labels.get("model_name").unwrap(), "qwen3-0.6b");
@@ -341,12 +333,7 @@ mod tests {
 
     #[test]
     fn empty_model_strings_do_not_emit_labels() {
-        let config = EngineConfig {
-            model: String::new(),
-            served_model_name: Some(String::new()),
-            ..Default::default()
-        };
-        let labels = EngineMetrics::with_engine_config(TestHierarchy::new(), &config)
+        let labels = EngineMetrics::with_model(TestHierarchy::new(), "", Some(""))
             .auto_labels()
             .clone();
         assert!(!labels.contains_key("model"));
@@ -410,11 +397,7 @@ mod tests {
             name: "generate".to_string(),
             parents: vec![leaf("drt"), leaf("dyn"), leaf("backend")],
         };
-        let config = EngineConfig {
-            model: "test-model".to_string(),
-            ..Default::default()
-        };
-        let metrics = EngineMetrics::with_engine_config(endpoint, &config);
+        let metrics = EngineMetrics::with_model(endpoint, "test-model", None);
         // Sanity: auto_labels contains the entries that would collide with
         // create_metric's auto-injection.
         let auto = metrics.auto_labels();

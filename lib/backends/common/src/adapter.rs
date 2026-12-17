@@ -1,10 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bridges [`LLMEngine`] (the author-facing trait) to [`AsyncEngine`]
-//! (the trait `Ingress::for_engine` consumes).
+//! The call wrapper of a host: it wraps the serving object of a tokens entry
+//! (a [`Serving`] of the [`Tokens`] payload) as an [`AsyncEngine`] (the trait
+//! `Ingress::for_engine` consumes).
 //!
-//! Decode-mode disagg defers `engine.abort()` until the first chunk to
+//! For each call it splits the request into the head and the one item in, makes
+//! the [`CallContext`], and keeps the abort slot of the call. It orders the
+//! cancel, makes the trace span, gives the signal for the first token, and ends
+//! each open call with an engine-shutdown error when the connection ends.
+//!
+//! Decode-mode disagg defers the abort of a call until the first chunk to
 //! avoid orphaning the prefill peer's NIXL KV transfer.
 
 use std::pin::Pin;
@@ -30,8 +36,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use crate::connection::{CallContext, Serving, TokenHead, Tokens};
 use crate::disagg::DisaggregationMode;
-use crate::engine::{FinishReason, FirstTokenNotifier, GenerateContext, LLMEngine, RawEngine};
+use crate::engine::{FinishReason, FirstTokenNotifier};
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::first_token::FirstTokenSource;
 
@@ -142,21 +149,35 @@ impl<T> Drop for CancelMonitorGuard<T> {
     }
 }
 
+/// The call wrapper of one tokens entry. `mode` is the role of the entry.
 pub(crate) struct EngineAdapter {
-    engine: Arc<dyn LLMEngine>,
+    serving: Arc<dyn Serving<Tokens>>,
     mode: DisaggregationMode,
+    takes_release: bool,
     first_token_source: Option<FirstTokenSource>,
-    engine_cleanup: CancellationToken,
+    calls: CancellationToken,
 }
 
 impl EngineAdapter {
-    pub(crate) fn new(engine: Arc<dyn LLMEngine>, mode: DisaggregationMode) -> Self {
+    /// A wrapper of an entry that takes no release request, with a calls token
+    /// that never fires.
+    pub(crate) fn new(serving: Arc<dyn Serving<Tokens>>, mode: DisaggregationMode) -> Self {
         Self {
-            engine,
+            serving,
             mode,
+            takes_release: false,
             first_token_source: None,
-            engine_cleanup: CancellationToken::new(),
+            calls: CancellationToken::new(),
         }
+    }
+
+    /// Set if the entry takes a request that releases an encoder result: its
+    /// description has the release rule for it. The wrapper checks the role
+    /// and the shape of each request with the release mark, and refuses it
+    /// when the entry takes none.
+    pub(crate) fn with_release_requests(mut self, takes_release: bool) -> Self {
+        self.takes_release = takes_release;
+        self
     }
 
     pub(crate) fn with_first_token_source(mut self, source: FirstTokenSource) -> Self {
@@ -164,19 +185,28 @@ impl EngineAdapter {
         self
     }
 
-    /// `token` is cancelled when the worker starts `engine.cleanup()`. A
-    /// request the engine then ends as cancelled (a `Cancelled` terminal or a
-    /// cancellation error), while its client is still waiting, becomes
-    /// `EngineShutdown`, which the frontend migrates to another worker.
-    pub(crate) fn with_engine_cleanup(mut self, token: CancellationToken) -> Self {
-        self.engine_cleanup = token;
+    /// `token` is the calls token of the connection: the host fires it when the
+    /// connection ends, before it calls `close`. Each open call whose client is
+    /// still waiting then ends with `EngineShutdown`, which the frontend
+    /// migrates to another worker: at once when its engine stream has no item
+    /// ready, or in place of the cancellation (a `Cancelled` terminal or a
+    /// cancellation error) that the engine gives for it.
+    pub(crate) fn with_calls_token(mut self, token: CancellationToken) -> Self {
+        self.calls = token;
         self
     }
 }
 
-fn ended_by_engine_cleanup(
+/// True if the client of the call waits for it: it did not stop the call.
+fn client_waits(ctx: &dyn AsyncEngineContext) -> bool {
+    !ctx.is_stopped() && !ctx.is_killed()
+}
+
+/// True if `item` is a cancellation that the engine gave because the
+/// connection ended, and not because the client stopped the call.
+fn cancelled_by_connection_end(
     item: &Result<LLMEngineOutput, DynamoError>,
-    engine_cleanup: &CancellationToken,
+    calls: &CancellationToken,
     ctx: &dyn AsyncEngineContext,
 ) -> bool {
     let is_cancelled = match item {
@@ -186,7 +216,7 @@ fn ended_by_engine_cleanup(
             ErrorType::Cancelled | ErrorType::Backend(BackendError::Cancelled)
         ),
     };
-    is_cancelled && engine_cleanup.is_cancelled() && !ctx.is_stopped() && !ctx.is_killed()
+    is_cancelled && calls.is_cancelled() && client_waits(ctx)
 }
 
 fn engine_shutdown_error() -> DynamoError {
@@ -264,10 +294,12 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             })
             .and_then(serde_json::Value::as_bool)
             == Some(true);
+        // The shape check reads the token IDs and the media, so it is on the
+        // whole request, before the split.
         if is_release
             && (!self.mode.is_encode()
                 || !request.is_encoder_result_release()
-                || !self.engine.is_cleanup_request(&request))
+                || !self.takes_release)
         {
             return Err(DynamoError::builder()
                 .error_type(ErrorType::Backend(BackendError::InvalidArgument))
@@ -366,16 +398,25 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             ctx.id(),
             dp_rank,
         );
-        let gen_ctx = GenerateContext::with_first_token_notifier(
+        let call_ctx = CallContext::with_first_token_notifier(
             ctx.clone(),
             first_token.clone(),
             handle.metadata().clone(),
-        );
+        )
+        .with_probe(request.is_probe);
+        // The copy of the host, taken before the plugin gets the context. The
+        // monitor runs it, and the monitor starts only after `call` returns:
+        // the plugin can fill the slot at any point of `call`, and a `call`
+        // that fails runs no abort.
+        let abort = call_ctx.abort_slot();
+        // Everything that this wrapper reads of the request is read above: the
+        // head has no token IDs and no media.
+        let (head, input) = TokenHead::split(request);
         // `.instrument()` the setup call so a setup-time error lands on the
         // same span as the streaming body.
-        let chunks = self
-            .engine
-            .generate(request, gen_ctx)
+        let ((), chunks) = self
+            .serving
+            .call(head, futures::stream::iter([input]).boxed(), call_ctx)
             .instrument(span.clone())
             .await
             .map_err(|e| {
@@ -392,9 +433,11 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let request_start = Instant::now();
 
         let (drop_tx, mut drop_rx) = oneshot::channel();
-        let abort_engine = self.engine.clone();
+        let abort_serving = self.serving.clone();
         let abort_ctx = ctx.clone();
         tokio::spawn(async move {
+            // The serving object lives as long as the abort of its call.
+            let _serving = abort_serving;
             let mut dropped_stream = None;
             // Stream teardown may race with cancellation.
             let cancelled = tokio::select! {
@@ -426,7 +469,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 }
                 tracing::debug!(
                     request_id = abort_ctx.id(),
-                    "deferring engine.abort() until first-token observed"
+                    "deferring the abort of the call until first-token observed"
                 );
                 tokio::select! {
                     biased;
@@ -438,7 +481,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                     _ = &mut drop_rx => return,
                 }
             }
-            if tokio::time::timeout(ABORT_TIMEOUT, abort_engine.abort(abort_ctx.clone()))
+            if tokio::time::timeout(ABORT_TIMEOUT, abort.run())
                 .await
                 .is_err()
             {
@@ -476,7 +519,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let is_handoff_terminal_mode =
             self.mode.is_prefill() || (self.mode.is_encode() && !is_encoder_control);
         let finalizer_span = span.clone();
-        let engine_cleanup = self.engine_cleanup.clone();
+        let calls = self.calls.clone();
         let mapped = async_stream::stream! {
             let finalizer = StreamSpanFinalizer::new(finalizer_span);
             let mut inner = guard;
@@ -488,6 +531,13 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             // so the per-chunk overhead is one timestamp + one Vec push.
             let mut itl_samples_ms: Vec<f64> = Vec::new();
             let mut last_token_at: Option<Instant> = None;
+            // The end of the connection. The future is made one time for the
+            // call, and it is polled only when the engine stream has no item
+            // ready: a chunk that is ready pays nothing for it.
+            let calls_ended = calls.cancelled();
+            tokio::pin!(calls_ended);
+            // False after the calls token fired: its future is done.
+            let mut waits_for_calls_end = true;
             // Moving an item is a ~1 KB copy: defer the error as a flag and
             // edit `item` in place. The flag is never cleared: the `Err` arm
             // always ends the loop.
@@ -496,13 +546,32 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 let mut item = if needs_shutdown_error {
                     Err(engine_shutdown_error())
                 } else {
-                    match inner.next().await {
+                    let next = std::future::poll_fn(|cx| {
+                        // The engine stream first: an item that is ready goes
+                        // out before the end of the connection, so the
+                        // migrated continuation has each token.
+                        if let Poll::Ready(next) = inner.poll_next_unpin(cx) {
+                            return Poll::Ready(next);
+                        }
+                        if waits_for_calls_end && calls_ended.as_mut().poll(cx).is_ready() {
+                            waits_for_calls_end = false;
+                            // The connection ended with this call open. A
+                            // client that stopped the call gets the end that
+                            // the engine gives for the cancel.
+                            if client_waits(&*stream_ctx) {
+                                return Poll::Ready(Some(Err(engine_shutdown_error())));
+                            }
+                        }
+                        Poll::Pending
+                    })
+                    .await;
+                    match next {
                         Some(item) => item,
                         None => break,
                     }
                 };
                 chunk_count += 1;
-                if ended_by_engine_cleanup(&item, &engine_cleanup, &*stream_ctx) {
+                if cancelled_by_connection_end(&item, &calls, &*stream_ctx) {
                     match &mut item {
                         // Forward the chunk's tokens first: the migrated
                         // continuation resumes from the tokens it has seen.
@@ -614,146 +683,15 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     }
 }
 
-/// Bridges a [`RawEngine`] to [`AsyncEngine`] — the non-token sibling of
-/// [`EngineAdapter`]. Request/response pass through as [`serde_json::Value`]:
-/// no `PreprocessedRequest`, no token telemetry (TTFT/ITL), no disagg
-/// first-token logic (media generation is aggregated-only). Since the wire
-/// shape is already JSON, this doubles as its own health-check probe — no
-/// `JsonProbeAdapter` wrapper needed.
-pub(crate) struct RawEngineAdapter {
-    engine: Arc<dyn RawEngine>,
-}
-
-impl RawEngineAdapter {
-    pub(crate) fn new(engine: Arc<dyn RawEngine>) -> Self {
-        Self { engine }
-    }
-}
-
-#[async_trait]
-impl AsyncEngine<SingleIn<serde_json::Value>, ManyOut<Annotated<serde_json::Value>>, Error>
-    for RawEngineAdapter
-{
-    async fn generate(
-        &self,
-        input: SingleIn<serde_json::Value>,
-    ) -> Result<ManyOut<Annotated<serde_json::Value>>, Error> {
-        let (request, handle) = input.into_parts();
-        let ctx: Arc<dyn AsyncEngineContext> = handle.context();
-
-        // Per-request span (nests under the runtime's `handle_payload`). No
-        // token-level attributes here — just the request id.
-        let span = tracing::info_span!(
-            target: "request_span",
-            "engine.generate",
-            request_id = %ctx.id(),
-            error_kind = tracing::field::Empty,
-        );
-
-        // No first-token signal: raw media engines are aggregated-only, never
-        // a disagg decode peer.
-        let gen_ctx = GenerateContext::with_metadata(ctx.clone(), None, handle.metadata().clone());
-        let chunks = self
-            .engine
-            .generate(request, gen_ctx)
-            .instrument(span.clone())
-            .await
-            .map_err(|e| {
-                span.record("error_kind", "setup_failed");
-                span.set_status(Status::error("setup_failed"));
-                tracing::debug!(
-                    request_id = ctx.id(),
-                    error = %e,
-                    error_type = ?e.error_type(),
-                    "raw engine.generate setup failed",
-                );
-                Error::from(e)
-            })?;
-
-        // Cancellation monitor: call engine.abort() on stop/kill. No
-        // first-token deferral (no disagg decode peer to protect).
-        let (drop_tx, mut drop_rx) = oneshot::channel();
-        let abort_engine = self.engine.clone();
-        let abort_ctx = ctx.clone();
-        tokio::spawn(async move {
-            let mut dropped_stream = None;
-            let cancelled = tokio::select! {
-                _ = abort_ctx.stopped() => {
-                    tracing::debug!(request_id = abort_ctx.id(), "cancellation observed (stopped)");
-                    true
-                }
-                _ = abort_ctx.killed() => {
-                    tracing::debug!(request_id = abort_ctx.id(), "cancellation observed (killed)");
-                    true
-                }
-                stream = &mut drop_rx => {
-                    dropped_stream = Some(stream);
-                    abort_ctx.is_stopped() || abort_ctx.is_killed()
-                },
-            };
-            if cancelled
-                && tokio::time::timeout(ABORT_TIMEOUT, abort_engine.abort(abort_ctx.clone()))
-                    .await
-                    .is_err()
-            {
-                tracing::warn!(
-                    request_id = abort_ctx.id(),
-                    timeout_secs = ABORT_TIMEOUT.as_secs(),
-                    "engine abort timed out; releasing cancelled stream"
-                );
-            }
-            drop((dropped_stream, drop_rx));
-        });
-        let guard = CancelMonitorGuard {
-            stream: Some(chunks),
-            drop_tx: Some(drop_tx),
-        };
-
-        let stream_ctx = ctx.clone();
-        let finalizer_span = span.clone();
-        let mapped = async_stream::stream! {
-            let finalizer = StreamSpanFinalizer::new(finalizer_span);
-            let mut inner = guard;
-            let mut chunk_count: usize = 0;
-            while let Some(item) = inner.next().await {
-                chunk_count += 1;
-                match item {
-                    Ok(value) => yield Annotated::from_data(value),
-                    Err(dynamo_err) => {
-                        tracing::debug!(
-                            request_id = stream_ctx.id(),
-                            error = %dynamo_err,
-                            "raw engine stream yielded typed error",
-                        );
-                        finalizer.mark_completed();
-                        yield Annotated::from_err(dynamo_err);
-                        return;
-                    }
-                }
-            }
-            // A raw stream has no terminal-chunk marker (the JSON carries no
-            // finish_reason); natural end of the generator IS the terminal.
-            finalizer.mark_completed();
-            tracing::debug!(
-                request_id = stream_ctx.id(),
-                chunks = chunk_count,
-                cancelled = stream_ctx.is_stopped(),
-                "raw stream complete"
-            );
-        };
-        Ok(ResponseStream::new(Box::pin(mapped), ctx))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{EngineConfig, FinishReason, LLMEngineOutputExt, chunk, usage};
+    use crate::connection::{ItemStream, ReplyStream, TokenInput};
+    use crate::engine::{FinishReason, LLMEngineOutputExt, chunk, usage};
     use crate::error::{BackendError, DynamoError, ErrorType};
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_runtime::pipeline::Context;
     use futures::StreamExt;
-    use futures::stream::BoxStream;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct StreamDropTracker {
@@ -768,8 +706,11 @@ mod tests {
         }
     }
 
-    /// Mock engine: yields a canned list of chunks with a per-chunk delay, and
-    /// records how many times `abort` is called.
+    /// What `call` of a fake serving object returns.
+    type TokenReply = Result<((), ReplyStream<LLMEngineOutput>), DynamoError>;
+
+    /// Mock engine behind a serving object: yields a canned list of chunks with
+    /// a per-chunk delay, and records how many times the abort of a call runs.
     struct MockEngine {
         chunks: Vec<LLMEngineOutput>,
         per_chunk_delay_ms: u64,
@@ -795,28 +736,30 @@ mod tests {
     }
 
     #[async_trait]
-    impl LLMEngine for MockEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            Ok(EngineConfig::default())
-        }
-
-        fn is_cleanup_request(&self, request: &PreprocessedRequest) -> bool {
-            // The adapter must validate shape even when an engine only checks intent.
-            request
-                .extra_args
-                .as_ref()
-                .and_then(|args| args.get("release_encoder_result"))
-                == Some(&serde_json::Value::Bool(true))
-        }
-
-        async fn generate(
+    impl Serving<Tokens> for MockEngine {
+        async fn call(
             &self,
-            _request: PreprocessedRequest,
-            context: GenerateContext,
-        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+            _head: TokenHead,
+            _input: ItemStream<TokenInput>,
+            context: CallContext,
+        ) -> TokenReply {
             if let Some(make_err) = self.setup_err {
                 return Err(make_err());
             }
+            let abort_calls = self.abort_calls.clone();
+            let pending_abort = self.pending_abort.clone();
+            context.on_abort(move || {
+                let abort_calls = abort_calls.clone();
+                let pending_abort = pending_abort.clone();
+                async move {
+                    if let Some(started) = &pending_abort {
+                        started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::task::yield_now().await;
+                    abort_calls.fetch_add(1, Ordering::SeqCst);
+                }
+            });
             let chunks = self.chunks.clone();
             let delay_ms = self.per_chunk_delay_ms;
             let ctx = context.inner_arc();
@@ -824,7 +767,7 @@ mod tests {
                 abort_calls: self.abort_calls.clone(),
                 abort_calls_at_drop: self.abort_calls_at_stream_drop.clone(),
             };
-            Ok(Box::pin(async_stream::stream! {
+            let stream = async_stream::stream! {
                 let _guard = guard;
                 for c in chunks {
                     if delay_ms > 0 {
@@ -833,20 +776,8 @@ mod tests {
                     if ctx.is_stopped() { break; }
                     yield Ok(c);
                 }
-            }))
-        }
-
-        async fn abort(&self, _context: Arc<dyn AsyncEngineContext>) {
-            if let Some(started) = &self.pending_abort {
-                started.notify_one();
-                std::future::pending::<()>().await;
-            }
-            tokio::task::yield_now().await;
-            self.abort_calls.fetch_add(1, Ordering::SeqCst);
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
+            };
+            Ok(((), Box::pin(stream)))
         }
     }
 
@@ -888,6 +819,115 @@ mod tests {
             0,
             "clean completion must not call engine.abort"
         );
+    }
+
+    /// What a [`RecordingEngine`] got for one call.
+    struct RecordedCall {
+        head: TokenHead,
+        items: Vec<TokenInput>,
+        is_probe: bool,
+        has_first_token_sender: bool,
+        metadata: std::collections::BTreeMap<String, String>,
+        context: Arc<dyn AsyncEngineContext>,
+    }
+
+    /// Records what `call` got, and answers with one `Stop` chunk.
+    #[derive(Default)]
+    struct RecordingEngine {
+        calls: std::sync::Mutex<Vec<RecordedCall>>,
+    }
+
+    #[async_trait]
+    impl Serving<Tokens> for RecordingEngine {
+        async fn call(
+            &self,
+            head: TokenHead,
+            input: ItemStream<TokenInput>,
+            ctx: CallContext,
+        ) -> TokenReply {
+            let items = input.collect().await;
+            self.calls.lock().unwrap().push(RecordedCall {
+                head,
+                items,
+                is_probe: ctx.is_probe(),
+                has_first_token_sender: ctx.first_token_sender().is_some(),
+                metadata: ctx.metadata().clone(),
+                context: ctx.inner_arc(),
+            });
+            Ok((
+                (),
+                Box::pin(futures::stream::iter([Ok(LLMEngineOutput::stop())])),
+            ))
+        }
+    }
+
+    /// The serving object gets the request of the pipeline in two parts: a
+    /// head with no input, and one item in with the token IDs and the media.
+    /// The two join to the request as it came. The context of the call has the
+    /// runtime context of the request (the same allocation, which a plugin can
+    /// use as the key of the call), the metadata of the request, the probe
+    /// mark, and a first-token sender for a decode call only.
+    #[tokio::test]
+    async fn serving_object_gets_the_split_request_and_the_context_of_the_call() {
+        for (mode, is_probe) in [
+            (DisaggregationMode::Aggregated, true),
+            (DisaggregationMode::Decode, false),
+        ] {
+            let engine = Arc::new(RecordingEngine::default());
+            let adapter = EngineAdapter::new(engine.clone(), mode);
+
+            let mut request = make_request(vec![1, 2, 3]);
+            request.is_probe = is_probe;
+            request.multi_modal_data = Some(
+                [(
+                    "image".to_string(),
+                    vec![
+                        dynamo_frontend_protocols::worker::preprocessor::MultimodalData::RawUrl(
+                            "data:image/png;base64,AA==".to_string(),
+                        ),
+                    ],
+                )]
+                .into(),
+            );
+            request.extra_args = Some(serde_json::json!({ "key": "value" }));
+            let sent = serde_json::to_value(&request).unwrap();
+            let token_ids = request.token_ids.clone();
+            let mut input = Context::new(request);
+            input.insert_metadata("traceparent", "00-trace");
+            let runtime_context = input.context();
+
+            let stream = adapter.generate(input).await.unwrap();
+            let collected: Vec<_> = stream.collect().await;
+            assert_eq!(collected.len(), 1);
+
+            let mut calls = std::mem::take(&mut *engine.calls.lock().unwrap());
+            assert_eq!(calls.len(), 1, "{mode:?}");
+            let mut call = calls.pop().unwrap();
+            assert!(call.head.request().token_ids.is_empty());
+            assert!(call.head.request().multi_modal_data.is_none());
+            assert_eq!(
+                call.items.len(),
+                1,
+                "a request of the pipeline is one item in"
+            );
+            let item = call.items.pop().unwrap();
+            // The same storage: the token IDs moved, they were not copied.
+            assert!(Arc::ptr_eq(&item.token_ids, &token_ids));
+            assert_eq!(item.multi_modal_data.as_ref().unwrap()["image"].len(), 1);
+            assert_eq!(
+                serde_json::to_value(call.head.into_request(item)).unwrap(),
+                sent
+            );
+
+            assert_eq!(call.is_probe, is_probe, "{mode:?}");
+            assert_eq!(call.has_first_token_sender, mode.is_decode(), "{mode:?}");
+            assert_eq!(call.metadata["traceparent"], "00-trace");
+            assert_eq!(
+                Arc::as_ptr(&call.context).addr(),
+                Arc::as_ptr(&runtime_context).addr(),
+                "the plugin must get the context allocation of the request"
+            );
+        }
     }
 
     #[tokio::test]
@@ -989,17 +1029,15 @@ mod tests {
     struct TerminalOnCancelEngine;
 
     #[async_trait]
-    impl LLMEngine for TerminalOnCancelEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            Ok(EngineConfig::default())
-        }
-        async fn generate(
+    impl Serving<Tokens> for TerminalOnCancelEngine {
+        async fn call(
             &self,
-            _request: PreprocessedRequest,
-            ctx: GenerateContext,
-        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+            _head: TokenHead,
+            _input: ItemStream<TokenInput>,
+            ctx: CallContext,
+        ) -> TokenReply {
             let ctx = ctx.inner_arc();
-            Ok(Box::pin(async_stream::stream! {
+            let stream = async_stream::stream! {
                 yield Ok(chunk::token(1));
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1008,10 +1046,8 @@ mod tests {
                         break;
                     }
                 }
-            }))
-        }
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
+            };
+            Ok(((), Box::pin(stream)))
         }
     }
 
@@ -1071,25 +1107,21 @@ mod tests {
     struct TypedMidStreamErrEngine;
 
     #[async_trait]
-    impl LLMEngine for TypedMidStreamErrEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            Ok(EngineConfig::default())
-        }
-        async fn generate(
+    impl Serving<Tokens> for TypedMidStreamErrEngine {
+        async fn call(
             &self,
-            _request: PreprocessedRequest,
-            _ctx: GenerateContext,
-        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
-            Ok(Box::pin(async_stream::stream! {
+            _head: TokenHead,
+            _input: ItemStream<TokenInput>,
+            _ctx: CallContext,
+        ) -> TokenReply {
+            let stream = async_stream::stream! {
                 yield Ok(chunk::token(1));
                 yield Err(DynamoError::builder()
                     .error_type(ErrorType::Backend(BackendError::InvalidArgument))
                     .message("bad mid-stream")
                     .build());
-            }))
-        }
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
+            };
+            Ok(((), Box::pin(stream)))
         }
     }
 
@@ -1119,26 +1151,23 @@ mod tests {
         assert!(stream.next().await.is_none());
     }
 
-    /// Ends every request as cancelled after one token, as a sidecar engine
-    /// does when `cleanup()` tears down its native streams: with a `Cancelled`
-    /// terminal (with or without a final token), or with a cancellation error
-    /// as SGLang's native HTTP path does.
+    /// Ends every request as cancelled after one token, as a plugin does when
+    /// `close` tears down its native streams: with a `Cancelled` terminal (with
+    /// or without a final token), or with a cancellation error as SGLang's
+    /// native HTTP path does.
     struct CancelledAfterTokenEngine {
         as_error: bool,
         terminal_token: bool,
     }
 
     #[async_trait]
-    impl LLMEngine for CancelledAfterTokenEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            Ok(EngineConfig::default())
-        }
-
-        async fn generate(
+    impl Serving<Tokens> for CancelledAfterTokenEngine {
+        async fn call(
             &self,
-            _request: PreprocessedRequest,
-            _context: GenerateContext,
-        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+            _head: TokenHead,
+            _input: ItemStream<TokenInput>,
+            _context: CallContext,
+        ) -> TokenReply {
             let terminal = if self.as_error {
                 Err(DynamoError::builder()
                     .error_type(ErrorType::Backend(BackendError::Cancelled))
@@ -1149,19 +1178,15 @@ mod tests {
             } else {
                 Ok(LLMEngineOutput::cancelled())
             };
-            Ok(Box::pin(futures::stream::iter([
-                Ok(chunk::token(11)),
-                terminal,
-            ])))
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
+            Ok((
+                (),
+                Box::pin(futures::stream::iter([Ok(chunk::token(11)), terminal])),
+            ))
         }
     }
 
-    /// A request the engine ends as cancelled after the worker starts
-    /// `engine.cleanup()` reaches the frontend as `EngineShutdown`, which it
+    /// A request the engine ends as cancelled after the calls token of its
+    /// connection fires reaches the frontend as `EngineShutdown`, which it
     /// migrates, unless the client has already gone.
     #[tokio::test]
     async fn adapter_reports_cleanup_cancellation_as_engine_shutdown() {
@@ -1180,7 +1205,7 @@ mod tests {
                 }),
                 DisaggregationMode::Aggregated,
             )
-            .with_engine_cleanup(cleanup.clone());
+            .with_calls_token(cleanup.clone());
             let input: Context<PreprocessedRequest> = Context::new(make_request(vec![1]));
             let ctrl = input.context();
             let mut stream = adapter.generate(input).await.unwrap();
@@ -1226,7 +1251,7 @@ mod tests {
             }),
             DisaggregationMode::Aggregated,
         )
-        .with_engine_cleanup(cleanup.clone());
+        .with_calls_token(cleanup.clone());
         let mut stream = adapter
             .generate(Context::new(make_request(vec![1])))
             .await
@@ -1249,14 +1274,229 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
+    // The end of a connection: the wrapper ends each open call when the
+    // calls token fires. A plugin does not end its streams in `close`.
+    // -------------------------------------------------------------------
+
+    use crate::connection::{EnginePlugin, EngineTarget, HostKind};
+    use crate::host::hosted::{CloseOutcome, HostedConnection};
+    use crate::testing::{FakePlugin, tokens_serving};
+    use crate::worker::WorkerConfig;
+
+    /// A connection of `fake` as a host holds it, and the call wrapper of its
+    /// tokens entry with the calls token of that connection.
+    async fn hosted_adapter(fake: &FakePlugin) -> (HostedConnection, EngineAdapter) {
+        let target = EngineTarget::new(
+            "http://127.0.0.1:30001",
+            HostKind::Sidecar,
+            WorkerConfig::default(),
+        );
+        let connection = fake.connect(&target).await.expect("the fake engine is up");
+        let connection = HostedConnection::new(connection);
+        let entry = connection.entries().pop().expect("one tokens entry");
+        let adapter = EngineAdapter::new(tokens_serving(&entry), DisaggregationMode::Aggregated)
+            .with_calls_token(connection.calls_token());
+        (connection, adapter)
+    }
+
+    /// The next item of a call that must end now.
+    async fn next_in_time(
+        stream: &mut ManyOut<Annotated<LLMEngineOutput>>,
+    ) -> Option<Annotated<LLMEngineOutput>> {
+        tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("the call did not end")
+    }
+
+    fn assert_engine_shutdown(terminal: Option<Annotated<LLMEngineOutput>>) {
+        let err = terminal
+            .expect("terminal")
+            .error
+            .expect("EngineShutdown error");
+        assert_eq!(
+            err.error_type(),
+            ErrorType::Backend(BackendError::EngineShutdown)
+        );
+    }
+
+    /// The host fires the calls token before it calls `close` of the plugin. A
+    /// call whose engine stream has no item ready then ends with
+    /// `EngineShutdown`, which the frontend migrates. The plugin does nothing
+    /// for it: its `close` does not end the stream, and no abort runs, because
+    /// the client did not stop the call.
+    #[tokio::test]
+    async fn open_call_ends_with_engine_shutdown_when_its_connection_ends() {
+        let (captured, _guard) = install_capture();
+        let fake = FakePlugin::new();
+        fake.hold_calls();
+        let (connection, adapter) = hosted_adapter(&fake).await;
+        let mut stream = adapter
+            .generate(Context::new(make_request(vec![1])))
+            .await
+            .unwrap();
+        assert!(futures::poll!(stream.next()).is_pending());
+        assert_eq!(fake.held(), 1);
+
+        assert_eq!(connection.close().await, CloseOutcome::Closed);
+        assert_eq!(fake.closes(), 1);
+
+        assert_engine_shutdown(next_in_time(&mut stream).await);
+        assert!(stream.next().await.is_none());
+
+        // The wrapper released the engine stream.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while fake.held() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the engine stream was not released");
+        assert_eq!(
+            fake.aborts(),
+            0,
+            "the end of a connection is not a cancel of the client"
+        );
+        let fields = captured.0.lock().unwrap().clone();
+        let err_kind = fields.get("error_kind").cloned().unwrap_or_default();
+        assert!(
+            err_kind.contains("EngineShutdown"),
+            "expected error_kind to contain EngineShutdown, got: {err_kind:?}"
+        );
+        assert_eq!(fields.get("cancelled").map(String::as_str), Some("false"));
+    }
+
+    /// A call that opens after the connection ended ends in the same way, at
+    /// the first time that its engine stream has no item ready.
+    #[tokio::test]
+    async fn call_that_opens_after_its_connection_ended_ends_with_engine_shutdown() {
+        let fake = FakePlugin::new();
+        fake.hold_calls();
+        let (connection, adapter) = hosted_adapter(&fake).await;
+        connection.close().await;
+
+        let mut stream = adapter
+            .generate(Context::new(make_request(vec![1])))
+            .await
+            .unwrap();
+        assert_engine_shutdown(next_in_time(&mut stream).await);
+        assert!(stream.next().await.is_none());
+    }
+
+    /// Gives two token chunks that are ready at once, then holds its stream
+    /// open with no further item.
+    struct TwoTokensThenOpenEngine;
+
+    #[async_trait]
+    impl Serving<Tokens> for TwoTokensThenOpenEngine {
+        async fn call(
+            &self,
+            _head: TokenHead,
+            _input: ItemStream<TokenInput>,
+            _ctx: CallContext,
+        ) -> TokenReply {
+            let ready = futures::stream::iter([
+                Ok::<_, DynamoError>(chunk::token(11)),
+                Ok(chunk::token(12)),
+            ]);
+            Ok(((), Box::pin(ready.chain(futures::stream::pending()))))
+        }
+    }
+
+    /// The wrapper polls the engine stream before it reads the calls token: each
+    /// item that is ready goes out, so the migrated continuation does not lose
+    /// it. The shutdown error comes when the engine stream has no item ready.
+    #[tokio::test]
+    async fn ready_items_go_out_before_the_engine_shutdown_of_a_connection_end() {
+        let calls = CancellationToken::new();
+        let adapter = EngineAdapter::new(
+            Arc::new(TwoTokensThenOpenEngine),
+            DisaggregationMode::Aggregated,
+        )
+        .with_calls_token(calls.clone());
+        let mut stream = adapter
+            .generate(Context::new(make_request(vec![1])))
+            .await
+            .unwrap();
+
+        // The connection ends before the first poll of the stream.
+        calls.cancel();
+        for token in [11, 12] {
+            let item = next_in_time(&mut stream).await.expect("token chunk");
+            let chunk = item.data.expect("token chunk");
+            assert_eq!(chunk.token_ids, vec![token]);
+            assert!(chunk.finish_reason.is_none());
+        }
+        assert_engine_shutdown(next_in_time(&mut stream).await);
+        assert!(stream.next().await.is_none());
+    }
+
+    /// A client that stopped its call gets no `EngineShutdown` when the
+    /// connection ends, in each order of the two events: the call stays open
+    /// until the engine ends it for the cancel, and the cancel still runs the
+    /// abort of the call.
+    #[tokio::test]
+    async fn connection_end_does_not_end_a_call_that_its_client_stopped() {
+        for (is_kill, stops_first) in [(false, true), (false, false), (true, true), (true, false)] {
+            let fake = FakePlugin::new();
+            // An engine that ends the stream of a cancelled call late, after
+            // the connection ended.
+            fake.script_stream([Ok(LLMEngineOutput::cancelled())]);
+            fake.ignore_cancel(true);
+            fake.hold_calls();
+            let (connection, adapter) = hosted_adapter(&fake).await;
+            let input = Context::new(make_request(vec![1]));
+            let ctrl = input.context();
+            let mut stream = adapter.generate(input).await.unwrap();
+            assert!(futures::poll!(stream.next()).is_pending());
+
+            let stop = || {
+                if is_kill {
+                    ctrl.kill();
+                } else {
+                    ctrl.stop_generating();
+                }
+            };
+            if stops_first {
+                stop();
+                connection.close().await;
+            } else {
+                // No poll of the stream between the two events.
+                connection.close().await;
+                stop();
+            }
+            // The calls token fired and the engine stream has no item ready:
+            // nothing goes out, at this poll and at the next one.
+            assert!(
+                futures::poll!(stream.next()).is_pending(),
+                "is_kill={is_kill} stops_first={stops_first}"
+            );
+            assert!(futures::poll!(stream.next()).is_pending());
+
+            fake.release_calls();
+            let terminal = next_in_time(&mut stream).await.expect("terminal");
+            let chunk = terminal.data.expect("the cancelled terminal of the engine");
+            assert!(matches!(chunk.finish_reason, Some(FinishReason::Cancelled)));
+            assert!(stream.next().await.is_none());
+
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while fake.aborts() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the cancel of the client did not run the abort of the call");
+        }
+    }
+
+    // -------------------------------------------------------------------
     // Deferred-abort behaviour for decode-mode workers.
     // -------------------------------------------------------------------
 
     use tokio::sync::Notify;
 
-    /// Engine whose `generate` parks on a barrier until the test releases
-    /// it. Records how many times `abort()` was called so we can assert
-    /// on timing.
+    /// Engine whose stream parks on a barrier until the test releases it.
+    /// Records how many times the abort of a call ran so we can assert on
+    /// timing.
     struct ParkedEngine {
         release: Arc<Notify>,
         abort_calls: Arc<AtomicUsize>,
@@ -1277,28 +1517,31 @@ mod tests {
         }
     }
 
+    /// Give `ctx` an abort that adds one to `abort_calls`.
+    fn count_aborts(ctx: &CallContext, abort_calls: &Arc<AtomicUsize>) {
+        let abort_calls = abort_calls.clone();
+        ctx.on_abort(move || {
+            abort_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(())
+        });
+    }
+
     #[async_trait]
-    impl LLMEngine for ParkedEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            Ok(EngineConfig::default())
-        }
-        async fn generate(
+    impl Serving<Tokens> for ParkedEngine {
+        async fn call(
             &self,
-            _request: PreprocessedRequest,
-            _ctx: GenerateContext,
-        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+            _head: TokenHead,
+            _input: ItemStream<TokenInput>,
+            ctx: CallContext,
+        ) -> TokenReply {
+            count_aborts(&ctx, &self.abort_calls);
             let release = self.release.clone();
-            Ok(Box::pin(async_stream::stream! {
+            let stream = async_stream::stream! {
                 release.notified().await;
                 yield Ok(chunk::token(42));
                 yield Ok(LLMEngineOutput::length().with_usage(usage(1, 1)));
-            }))
-        }
-        async fn abort(&self, _ctx: Arc<dyn AsyncEngineContext>) {
-            self.abort_calls.fetch_add(1, Ordering::SeqCst);
-        }
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
+            };
+            Ok(((), Box::pin(stream)))
         }
     }
 
@@ -1391,34 +1634,28 @@ mod tests {
 
     /// Engine that fires the side-channel first-token notify on entry and
     /// then parks, modelling an engine (e.g. TRT-LLM reading an aqueue) that
-    /// observes first-token before the main `generate` stream yields anything.
+    /// observes first-token before the stream of the call yields anything.
     struct SideChannelEngine {
         release: Arc<Notify>,
         abort_calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
-    impl LLMEngine for SideChannelEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            Ok(EngineConfig::default())
-        }
-        async fn generate(
+    impl Serving<Tokens> for SideChannelEngine {
+        async fn call(
             &self,
-            _request: PreprocessedRequest,
-            ctx: GenerateContext,
-        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+            _head: TokenHead,
+            _input: ItemStream<TokenInput>,
+            ctx: CallContext,
+        ) -> TokenReply {
             ctx.notify_first_token();
+            count_aborts(&ctx, &self.abort_calls);
             let release = self.release.clone();
-            Ok(Box::pin(async_stream::stream! {
+            let stream = async_stream::stream! {
                 release.notified().await;
                 yield Ok(LLMEngineOutput::length().with_usage(usage(1, 0)));
-            }))
-        }
-        async fn abort(&self, _ctx: Arc<dyn AsyncEngineContext>) {
-            self.abort_calls.fetch_add(1, Ordering::SeqCst);
-        }
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
+            };
+            Ok(((), Box::pin(stream)))
         }
     }
 
@@ -2073,7 +2310,8 @@ mod tests {
     async fn encode_release_acknowledges_without_a_handoff_or_trace_link() {
         let (_guard, _, _) = install_trace_context_injection();
         let (engine, _) = MockEngine::new(vec![LLMEngineOutput::stop()]);
-        let adapter = EngineAdapter::new(engine, DisaggregationMode::Encode);
+        let adapter =
+            EngineAdapter::new(engine, DisaggregationMode::Encode).with_release_requests(true);
         let mut request = make_request(Vec::new());
         request.encoder_result = Some(serde_json::json!({"opaque": "encoder-cache"}));
         request.extra_args = Some(serde_json::json!({"release_encoder_result": true}));
@@ -2094,7 +2332,10 @@ mod tests {
     #[tokio::test]
     async fn malformed_encoder_release_cannot_run_as_inference() {
         let (engine, _) = MockEngine::new(Vec::new());
-        let adapter = EngineAdapter::new(engine, DisaggregationMode::Encode);
+        // The entry takes release requests: only the shape check of the
+        // wrapper refuses this one.
+        let adapter =
+            EngineAdapter::new(engine, DisaggregationMode::Encode).with_release_requests(true);
         let mut request = make_request(vec![1]);
         request.encoder_result = Some(serde_json::json!({"ref": "original"}));
         request.extra_args = Some(serde_json::json!({"release_encoder_result": true}));
@@ -2108,6 +2349,7 @@ mod tests {
     #[tokio::test]
     async fn encoder_release_is_rejected_by_backends_without_cleanup_support() {
         let (engine, _, _) = ParkedEngine::new();
+        // The entry takes no release request, which is the default.
         let adapter = EngineAdapter::new(engine, DisaggregationMode::Encode);
         let mut request = make_request(Vec::new());
         request.encoder_result = Some(serde_json::json!({"ref": "original"}));
@@ -2177,238 +2419,5 @@ mod tests {
             .expect("encode terminal with no tokens must be stamped via fallback");
         assert_eq!(link.trace_id, trace_id);
         assert_eq!(link.span_id, span_id);
-    }
-
-    // -------------------------------------------------------------------
-    // RawEngineAdapter (image/video/audio JSON passthrough).
-    // -------------------------------------------------------------------
-
-    /// Raw media mock: yields a canned list of JSON values (or a typed
-    /// mid-stream error after `err_after` items), and counts `abort` calls.
-    struct RawMockEngine {
-        chunks: Vec<serde_json::Value>,
-        per_chunk_delay_ms: u64,
-        err_after: Option<usize>,
-        setup_err: Option<fn() -> DynamoError>,
-        abort_calls: Arc<AtomicUsize>,
-        abort_calls_at_stream_drop: Arc<AtomicUsize>,
-        pending_abort: Option<Arc<Notify>>,
-    }
-
-    impl RawMockEngine {
-        fn new(chunks: Vec<serde_json::Value>) -> Arc<Self> {
-            Arc::new(Self {
-                chunks,
-                per_chunk_delay_ms: 0,
-                err_after: None,
-                setup_err: None,
-                abort_calls: Arc::new(AtomicUsize::new(0)),
-                abort_calls_at_stream_drop: Arc::new(AtomicUsize::new(usize::MAX)),
-                pending_abort: None,
-            })
-        }
-    }
-
-    #[async_trait]
-    impl RawEngine for RawMockEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            Ok(EngineConfig::default())
-        }
-
-        async fn generate(
-            &self,
-            _request: serde_json::Value,
-            context: GenerateContext,
-        ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
-        {
-            if let Some(make_err) = self.setup_err {
-                return Err(make_err());
-            }
-            let chunks = self.chunks.clone();
-            let delay_ms = self.per_chunk_delay_ms;
-            let err_after = self.err_after;
-            let ctx = context.inner_arc();
-            let guard = StreamDropTracker {
-                abort_calls: self.abort_calls.clone(),
-                abort_calls_at_drop: self.abort_calls_at_stream_drop.clone(),
-            };
-            Ok(Box::pin(async_stream::stream! {
-                let _guard = guard;
-                for (i, c) in chunks.into_iter().enumerate() {
-                    if Some(i) == err_after {
-                        yield Err(DynamoError::builder()
-                            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-                            .message("bad raw mid-stream")
-                            .build());
-                        return;
-                    }
-                    if delay_ms > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                    }
-                    if ctx.is_stopped() { break; }
-                    yield Ok(c);
-                }
-            }))
-        }
-
-        async fn abort(&self, _ctx: Arc<dyn AsyncEngineContext>) {
-            if let Some(started) = &self.pending_abort {
-                started.notify_one();
-                std::future::pending::<()>().await;
-            }
-            tokio::task::yield_now().await;
-            self.abort_calls.fetch_add(1, Ordering::SeqCst);
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn raw_adapter_passes_json_chunks_through() {
-        let engine = RawMockEngine::new(vec![
-            serde_json::json!({"progress": 50}),
-            serde_json::json!({"created": 1, "data": [{"url": "http://x/img.png"}]}),
-        ]);
-        let abort_ct = engine.abort_calls.clone();
-        let adapter = RawEngineAdapter::new(engine);
-
-        let input = Context::new(serde_json::json!({"prompt": "a cat"}));
-        let stream = adapter.generate(input).await.unwrap();
-        let collected: Vec<_> = stream.collect().await;
-
-        assert_eq!(collected.len(), 2);
-        assert_eq!(collected[0].data.as_ref().unwrap()["progress"], 50);
-        assert_eq!(
-            collected[1].data.as_ref().unwrap()["data"][0]["url"],
-            "http://x/img.png"
-        );
-        assert_eq!(
-            abort_ct.load(Ordering::SeqCst),
-            0,
-            "clean completion must not call engine.abort"
-        );
-    }
-
-    #[tokio::test]
-    async fn raw_adapter_setup_error_propagates() {
-        let engine = Arc::new(RawMockEngine {
-            chunks: vec![],
-            per_chunk_delay_ms: 0,
-            err_after: None,
-            setup_err: Some(|| {
-                DynamoError::builder()
-                    .error_type(ErrorType::Backend(BackendError::Unknown))
-                    .message("raw init failed")
-                    .build()
-            }),
-            abort_calls: Arc::new(AtomicUsize::new(0)),
-            abort_calls_at_stream_drop: Arc::new(AtomicUsize::new(usize::MAX)),
-            pending_abort: None,
-        });
-        let adapter = RawEngineAdapter::new(engine);
-        let input = Context::new(serde_json::json!({"prompt": "x"}));
-        let err = adapter.generate(input).await.unwrap_err();
-        assert!(err.to_string().contains("raw init failed"));
-    }
-
-    #[tokio::test]
-    async fn raw_adapter_forwards_typed_mid_stream_error() {
-        let engine = Arc::new(RawMockEngine {
-            chunks: vec![serde_json::json!({"progress": 10}), serde_json::json!({})],
-            per_chunk_delay_ms: 0,
-            err_after: Some(1),
-            setup_err: None,
-            abort_calls: Arc::new(AtomicUsize::new(0)),
-            abort_calls_at_stream_drop: Arc::new(AtomicUsize::new(usize::MAX)),
-            pending_abort: None,
-        });
-        let adapter = RawEngineAdapter::new(engine);
-        let input = Context::new(serde_json::json!({"prompt": "x"}));
-        let mut stream = adapter.generate(input).await.unwrap();
-
-        let first = stream.next().await.expect("first chunk");
-        assert!(first.data.is_some());
-
-        let err_item = stream.next().await.expect("typed error item");
-        assert!(err_item.is_error(), "second item must be Annotated::error");
-        let err = err_item.error.expect("typed DynamoError carried through");
-        assert_eq!(
-            err.error_type(),
-            ErrorType::Backend(BackendError::InvalidArgument)
-        );
-        assert!(stream.next().await.is_none(), "no items after typed error");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn raw_adapter_releases_stream_when_abort_stalls() {
-        for has_started_abort in [false, true] {
-            let mut engine = RawMockEngine::new(vec![serde_json::json!({"progress": 1})]);
-            let started = Arc::new(Notify::new());
-            Arc::get_mut(&mut engine).unwrap().pending_abort = Some(started.clone());
-            let abort_calls_at_drop = engine.abort_calls_at_stream_drop.clone();
-            let adapter = RawEngineAdapter::new(engine);
-            let input = Context::new(serde_json::json!({"prompt": "x"}));
-            let ctrl = input.context();
-            let mut stream = adapter.generate(input).await.unwrap();
-            stream.next().await.expect("first chunk");
-            ctrl.stop_generating();
-
-            if has_started_abort {
-                started.notified().await;
-                drop(stream);
-            } else {
-                drop(stream);
-                started.notified().await;
-            }
-            tokio::time::advance(ABORT_TIMEOUT - Duration::from_millis(1)).await;
-            assert_eq!(abort_calls_at_drop.load(Ordering::SeqCst), usize::MAX);
-
-            tokio::time::advance(Duration::from_millis(1)).await;
-            tokio::task::yield_now().await;
-            assert_eq!(
-                abort_calls_at_drop.load(Ordering::SeqCst),
-                0,
-                "engine stream must be released when abort exceeds its deadline"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn raw_adapter_cancellation_triggers_engine_abort() {
-        for is_kill in [false, true] {
-            for _ in 0..32 {
-                let engine = RawMockEngine::new(vec![serde_json::json!({"progress": 1})]);
-                let abort_ct = engine.abort_calls.clone();
-                let abort_calls_at_drop = engine.abort_calls_at_stream_drop.clone();
-                let adapter = RawEngineAdapter::new(engine);
-                let input = Context::new(serde_json::json!({"prompt": "x"}));
-                let ctrl = input.context();
-                let mut stream = adapter.generate(input).await.unwrap();
-
-                let _first = stream.next().await.expect("at least one chunk");
-                if is_kill {
-                    ctrl.kill();
-                } else {
-                    ctrl.stop_generating();
-                }
-                drop(stream);
-
-                tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                    while abort_calls_at_drop.load(Ordering::SeqCst) == usize::MAX {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("engine stream was not released after cancellation");
-                assert_eq!(
-                    abort_calls_at_drop.load(Ordering::SeqCst),
-                    1,
-                    "engine stream dropped before abort completed"
-                );
-                assert_eq!(abort_ct.load(Ordering::SeqCst), 1);
-            }
-        }
     }
 }

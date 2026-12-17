@@ -1,28 +1,35 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Host engines this process does not run, for a frontend that dials them directly.
+//! The direct host: a frontend that dials each engine itself, with no process beside the engine.
 //!
-//! In sidecar mode a worker process beside the engine runs an [`LLMEngine`](crate::LLMEngine): it
-//! registers the engine with discovery and serves the request plane through
-//! [`EngineAdapter`]. In direct mode the frontend runs that same engine
-//! implementation and adapter itself. It registers each engine in its own
-//! discovery under the engine's own instance id as a `TransportType::Direct`
-//! worker, so model watching, routing and prefill activation run unchanged.
-//! [`DirectDispatch`] is registered as the runtime's direct dispatch, so routers
-//! hand each request for those workers to it, and it calls the engine's
-//! adapter in-process.
+//! The operator lists the engines. For each address the host keeps one connection of the
+//! engine plugin, in a loop:
 //!
-//! The host drives any [`EngineKind`] it can dispatch to: an [`LLMEngine`](crate::LLMEngine)
-//! through the token pipeline, and an experimental
-//! [`ActionEngine`](crate::experimental::actions::ActionEngine) through
-//! one bidirectional stream of opaque frames per session. A [`RawEngine`](crate::RawEngine)
-//! is not served in direct mode yet.
+//! | Step | What the host does |
+//! |---|---|
+//! | Connect | `connect` of the plugin, with a limit of 30 s. A shutdown cancels it |
+//! | Check | The accept checks ([`crate::host::accept`]). A connection that the host rejects is closed |
+//! | Register | The call wrapper of the entry in [`DirectDispatch`], then its endpoint record and its model card in discovery, then one capability report for each entry |
+//! | Serve | The host follows the readiness of the entry and the loss of the connection |
+//! | Hold | While the entry is not ready, its endpoint record is out of discovery: routers place no new request on it. The model card and the dispatch entry stay, so the open calls continue |
+//! | Loss | The records and the dispatch entry go. The open calls end with an engine-shutdown error. `close` runs one time, with a limit of 10 s |
+//! | Wait | 1 s, then double for each wait, 30 s at most, and 1 s again after a connection registers. 30 s after a configuration error or a rejected connection. Then the host connects again |
+//! | Host stop | The entry serves for the drain window of the HTTP service. Then the host does the steps of a loss, and no `connect` |
 //!
-//! An engine that stops serving ([`EngineKind`]'s `engine_lost`) leaves
-//! discovery and is probed again until it serves, then registered again. An
-//! engine whose configuration this frontend rejects is logged as an error and
-//! not probed again.
+//! The records are in the discovery of this process. The endpoint record is a
+//! `TransportType::Direct` worker under the instance id of the engine, so model watching,
+//! routing and prefill activation run unchanged. The instance id is a hash of the address: it
+//! is the same after each `connect`, and in each frontend that lists the engine.
+//! [`DirectDispatch`] is the direct dispatch of the runtime: a router hands each request for
+//! those workers to it, and it calls the call wrapper of the entry in this process.
+//!
+//! The host serves one entry with the tokens payload for each engine. An entry with the
+//! frames payload or the JSON payload is off, and its capability report has the reason.
+//!
+//! KV events: the host writes the ZMQ publishers of the entry into its model card, and the
+//! router of the frontend subscribes to them. The host has no publisher for KV events that a
+//! plugin pushes, so it rejects a connection with such a source while KV routing is on.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -35,8 +42,6 @@ use dynamo_model_card::local_model::model_card_instance;
 use dynamo_model_card::local_model::runtime_config::{
     DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY, DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY,
 };
-use dynamo_model_card::model_type::{ModelInput, ModelType};
-use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::component::{Instance, TransportType};
 use dynamo_runtime::discovery::DiscoveryInstance;
@@ -47,29 +52,29 @@ use dynamo_runtime::pipeline::{
     ResponseStream, SingleIn, StreamingDispatch,
 };
 use dynamo_runtime::protocols::annotated::Annotated;
-use futures::future::BoxFuture;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
 use crate::adapter::EngineAdapter;
-use crate::disagg::DisaggregationMode;
-use crate::engine::{EngineConfig, KvEventSource};
-use crate::error::{BackendError, DynamoError, ErrorType};
-use crate::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
-use crate::plugins::EngineBuild;
+use crate::connection::{
+    EngineParameters, EnginePlugin, EngineTarget, Entry, EntryServing, HostKind, ReleaseRule,
+};
+use crate::engine::KvEventSource;
+use crate::error::{BackendError, DynamoError, ErrorType, invalid_argument};
+use crate::host::NOT_BUILT;
+use crate::host::accept::{Accepted, accept, accept_plugin, is_configuration_error};
+use crate::host::hosted::{HostedConnection, connect_with_limit};
+use crate::host::limits::{Backoff, CONNECT_LIMIT, REJECTED_WAIT};
+use crate::host::report::CapabilityReport;
 use crate::worker::{
-    EngineKind, WorkerConfig, build_local_model, resolve_model_type, resolve_worker_type_and_needs,
-    validate_llm_model_input,
+    WorkerConfig, build_local_model, resolve_model_type, resolve_worker_type_and_needs,
 };
 
-/// Delay after the first failed probe, and before the first probe of an engine
-/// that stopped serving. It doubles after each failed probe and each time the
-/// engine is lost, until the engine has served for `REPROBE_MAX_DELAY`.
-const REPROBE_INITIAL_DELAY: Duration = Duration::from_secs(1);
-/// Upper bound on the delay between probes of an engine that is not serving,
-/// and how long an engine must serve before that delay starts over.
-const REPROBE_MAX_DELAY: Duration = Duration::from_secs(30);
+/// The wait before the host calls discovery again, after a call that puts the endpoint record
+/// of an entry into discovery, or takes it out, failed.
+const PLACEMENT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// One engine the frontend dials, as the operator listed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,30 +83,7 @@ pub struct DirectEngineSpec {
     pub url: String,
 }
 
-/// Builds the engine implementation that talks to one listed engine, and the
-/// worker configuration a sidecar for that engine would run with; the same
-/// constructor that sidecar runs, which usually asks the engine what it is
-/// (its role, model and parsers).
-///
-/// The host calls it on every probe and retries every error it returns, with
-/// backoff: from an engine that is down, and from one that reports something
-/// its sidecar would not run with. The host does not check a spec's address
-/// either: a caller that wants a malformed one to fail startup checks it
-/// first, as the Python entry point does.
-///
-/// The host never cancels or times out the build or the engine's `start`, as
-/// `Worker` does not: the engine must bound them itself (the sidecar
-/// transports return `startup_timeout` errors). One that never returns leaves
-/// its engine unregistered and never probed again.
-///
-/// The host serves exactly one engine per spec. A build of several engines, of
-/// none, or of a node that serves no engine is a configuration error: it is
-/// logged and the spec is not probed again.
-pub type DirectEngineFactory = Arc<
-    dyn Fn(&DirectEngineSpec) -> BoxFuture<'static, Result<EngineBuild, DynamoError>> + Send + Sync,
->;
-
-/// Frontend settings an engine factory applies to every engine it builds.
+/// Frontend settings the host applies to every entry it serves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DirectEngineOptions {
     /// The namespace the engines register in. The frontend's model filter
@@ -113,8 +95,8 @@ pub struct DirectEngineOptions {
 }
 
 impl DirectEngineOptions {
-    /// Set these on the configuration the backend's constructor returned. The
-    /// namespace replaces the constructor's default, so the frontend's model
+    /// Set these on the worker settings of an entry, as its plugin gave them. The
+    /// namespace replaces the plugin's, so the frontend's model
     /// filter admits the engine.
     ///
     /// The model path acts as `--model-path` does for discovered workers: the
@@ -130,15 +112,13 @@ impl DirectEngineOptions {
     }
 }
 
-/// The routers' final hop in direct mode: the adapter of the engine each
+/// The routers' final hop in direct mode: the call wrapper of the engine each
 /// request was routed to.
 #[derive(Default)]
 pub struct DirectDispatch {
     adapters: parking_lot::RwLock<HashMap<u64, Arc<EngineAdapter>>>,
-    /// Action engines, which serve their sessions without an adapter.
-    actions: parking_lot::RwLock<HashMap<u64, Arc<dyn ActionEngine>>>,
-    /// One supervisor per engine. Nothing waits for them on shutdown: an
-    /// engine's cleanup releases only this process's client, not the engine,
+    /// One supervisor per engine. Nothing waits for them on shutdown: `close`
+    /// of a connection releases only this process's client, not the engine,
     /// which runs elsewhere.
     supervisors: TaskTracker,
 }
@@ -234,64 +214,27 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
     }
 }
 
-#[async_trait]
-impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
-    async fn generate(
-        &self,
-        _request: SingleIn<AddressedRequest<ActionFrame>>,
-    ) -> Result<ManyOut<ActionResponse>, Error> {
-        Err(error(
-            ErrorType::Backend(BackendError::InvalidArgument),
-            "action engines serve bidirectional sessions only",
-        )
-        .into())
-    }
-
-    async fn generate_bidirectional(
-        &self,
-        instance: Instance,
-        _address: String,
-        input: ManyIn<ActionFrame>,
-    ) -> Result<ManyOut<ActionResponse>, Error> {
-        let instance_id = instance.id();
-        let engine = self
-            .actions
-            .read()
-            .get(&instance_id)
-            .cloned()
-            .ok_or_else(|| {
-                error(
-                    ErrorType::CannotConnect,
-                    format!("engine {instance_id} is not serving"),
-                )
-            })?;
-        // As for an `LLMEngine` above, a session that fails to open because
-        // the client went away ends without an error. Any other failure
-        // reaches the router as the fault it acts on.
-        let session = input.context();
-        match engine.generate(input).await {
-            Ok(stream) => Ok(stream),
-            Err(_) if session.is_stopped() || session.is_killed() => Ok(ResponseStream::new(
-                Box::pin(futures::stream::empty()),
-                session,
-            )),
-            Err(setup_error) => Err(action_session_open_error(setup_error).into()),
-        }
-    }
-}
-
-/// Host every listed engine, each on its own as a sidecar would: probe it until
-/// it serves, register it, and keep it registered while it serves. Returns once
-/// every engine's supervisor runs, without waiting for any engine to serve; an
-/// engine that is down is probed with backoff until it serves, and the others
-/// serve meanwhile. Fails on shared discovery, an empty list, an engine listed
-/// twice, or a runtime that already has a direct dispatch, which a second call
-/// on one runtime finds. An engine the factory builds but whose configuration
-/// this frontend rejects (an `InvalidArgument` error, such as KV events it
-/// cannot subscribe to) is logged as an error and not probed again.
+/// Host every listed engine through connections of `plugin`, each in its own loop: connect to
+/// it, register its entry, and keep the entry registered while the connection lives. Returns
+/// once the loop of every engine runs, without waiting for any engine to serve; an engine
+/// that is down is connected again after a wait, and the others serve meanwhile.
 ///
-/// Each engine's worker configuration, and with it its role, comes from the
-/// factory on every probe.
+/// - `engine` is the engine type, for example `sglang`. The capability report names the
+///   engine by it.
+/// - `parameters` are the operator's settings for the engine type. The target of each
+///   `connect` has them.
+/// - `options` are the frontend's settings for every entry.
+///
+/// Fails, and calls no `connect`, on shared discovery, an empty list, an engine listed twice,
+/// a plugin that does not list the direct host or that refuses the parameters, or a runtime
+/// that already has a direct dispatch, which a second call on one runtime finds.
+///
+/// A connection that this frontend rejects (such as one with KV events it cannot subscribe
+/// to), and a `connect` that fails with an invalid-argument error, are logged as errors. The
+/// host connects again after 30 s: the operator must change something first.
+///
+/// Each entry's worker settings, and with them its role, come from the plugin on every
+/// `connect`.
 ///
 /// `drt` must use process-local discovery: the engines are listed by the
 /// operator, not discovered, and their records name addresses only this
@@ -303,10 +246,22 @@ impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
 pub async fn serve_direct_engines(
     drt: &DistributedRuntime,
     specs: Vec<DirectEngineSpec>,
-    factory: DirectEngineFactory,
+    plugin: Arc<dyn EnginePlugin>,
+    engine: &str,
+    parameters: EngineParameters,
+    options: DirectEngineOptions,
 ) -> Result<Arc<DirectDispatch>, DynamoError> {
     let shutdown_drain = dynamo_runtime::config::http_graceful_shutdown_timeout();
-    serve_engines(drt, specs, factory, shutdown_drain).await
+    serve_engines(
+        drt,
+        specs,
+        plugin,
+        engine,
+        parameters,
+        options,
+        shutdown_drain,
+    )
+    .await
 }
 
 /// [`serve_direct_engines`] with an explicit shutdown drain window, for cross-crate tests.
@@ -314,17 +269,32 @@ pub async fn serve_direct_engines(
 pub async fn serve_direct_engines_with_shutdown_drain(
     drt: &DistributedRuntime,
     specs: Vec<DirectEngineSpec>,
-    factory: DirectEngineFactory,
+    plugin: Arc<dyn EnginePlugin>,
+    engine: &str,
+    parameters: EngineParameters,
+    options: DirectEngineOptions,
     shutdown_drain: Duration,
 ) -> Result<Arc<DirectDispatch>, DynamoError> {
-    serve_engines(drt, specs, factory, shutdown_drain).await
+    serve_engines(
+        drt,
+        specs,
+        plugin,
+        engine,
+        parameters,
+        options,
+        shutdown_drain,
+    )
+    .await
 }
 
 /// [`serve_direct_engines`] with the shutdown drain window given.
 async fn serve_engines(
     drt: &DistributedRuntime,
     specs: Vec<DirectEngineSpec>,
-    factory: DirectEngineFactory,
+    plugin: Arc<dyn EnginePlugin>,
+    engine: &str,
+    parameters: EngineParameters,
+    options: DirectEngineOptions,
     shutdown_drain: Duration,
 ) -> Result<Arc<DirectDispatch>, DynamoError> {
     if !drt.discovery_is_process_local() {
@@ -349,6 +319,11 @@ async fn serve_engines(
             ));
         }
     }
+    // The host makes no `connect` to a plugin that it refuses.
+    accept_plugin(plugin.as_ref(), HostKind::Direct)?;
+    plugin
+        .validate(&parameters)
+        .map_err(|refused| invalid_argument(format!("engine parameters: {refused}")))?;
 
     // Before any engine is published: routers check for this dispatch once,
     // when the first model card builds them.
@@ -356,7 +331,6 @@ async fn serve_engines(
     drt.register_direct_dispatch::<PreprocessedRequest, Annotated<LLMEngineOutput>>(
         dispatch.clone(),
     )
-    .and_then(|()| drt.register_direct_dispatch::<ActionFrame, ActionResponse>(dispatch.clone()))
     .map_err(|register_error| {
         error(
             ErrorType::Backend(BackendError::InvalidArgument),
@@ -367,9 +341,10 @@ async fn serve_engines(
     for spec in specs {
         let host = DirectEngineHost {
             drt: drt.clone(),
-            instance_id: instance_id_for_url(&spec.url),
-            spec,
-            factory: factory.clone(),
+            plugin: plugin.clone(),
+            engine: engine.to_string(),
+            target: target(&spec.url, &parameters, &options),
+            options: options.clone(),
             dispatch: dispatch.clone(),
             shutdown_drain,
         };
@@ -390,290 +365,219 @@ fn normalized_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
-/// One listed engine and everything needed to (re)register it.
+/// The target of each `connect` to the engine at `url`. The address is as the operator
+/// listed it. The worker settings have the frontend's namespace. The target has no runtime
+/// handle: a plugin makes no record of its own in the discovery of a frontend.
+fn target(url: &str, parameters: &EngineParameters, options: &DirectEngineOptions) -> EngineTarget {
+    let worker = WorkerConfig {
+        namespace: options.namespace.clone(),
+        ..WorkerConfig::default()
+    };
+    EngineTarget::new(url, HostKind::Direct, worker)
+        .with_parameters(parameters.clone())
+        .with_instance_id(instance_id_for_url(url))
+        .with_connect_timeout(CONNECT_LIMIT)
+}
+
+/// One listed engine and everything needed to connect to it again.
 struct DirectEngineHost {
     drt: DistributedRuntime,
-    spec: DirectEngineSpec,
-    instance_id: u64,
-    factory: DirectEngineFactory,
+    plugin: Arc<dyn EnginePlugin>,
+    /// The engine type, for the capability report.
+    engine: String,
+    /// The target of each `connect`. Its instance id is also the key of the engine in the
+    /// dispatch and the instance id of its records.
+    target: EngineTarget,
+    options: DirectEngineOptions,
     dispatch: Arc<DirectDispatch>,
     /// How long the engine keeps serving once runtime shutdown starts.
     shutdown_drain: Duration,
 }
 
-/// An engine that serves and the discovery records that publish it.
-struct HostedEngine {
-    engine: EngineKind,
-    registered: Vec<DiscoveryInstance>,
-    /// Cancelled as `engine.cleanup()` starts, so the adapter reports requests
-    /// the engine ends during cleanup as `EngineShutdown`, which the frontend
-    /// migrates; see `EngineAdapter::with_engine_cleanup`. Nothing observes it
-    /// for an action engine: its `cleanup` ends its sessions, which do not
-    /// migrate.
-    engine_cleanup: CancellationToken,
+/// The entry of a connection that the host registered, and the records that publish it.
+struct RegisteredEntry {
+    /// The model card, in discovery from the registration to the withdrawal. `None` until
+    /// the host registers it.
+    card: Option<DiscoveryInstance>,
+    /// The endpoint record. Routers place new requests on the entry while it is in
+    /// discovery.
+    endpoint: DiscoveryInstance,
+    /// Whether the endpoint record is in discovery. `None` after a call of discovery that
+    /// failed: the host does not know.
+    placed: Option<bool>,
+    /// The readiness signal of the entry. An entry with none is always ready.
+    readiness: Option<watch::Receiver<bool>>,
+}
+
+impl RegisteredEntry {
+    /// The live value of the readiness signal. After the plugin drops its sender, the last
+    /// value stays.
+    fn is_ready(&mut self) -> bool {
+        self.readiness
+            .as_mut()
+            .is_none_or(|signal| *signal.borrow_and_update())
+    }
+}
+
+/// Resolves when the readiness signal has a new value: `true`. Resolves with `false` when
+/// the plugin dropped its sender, so no value can follow. Never resolves for an entry with no
+/// signal.
+async fn readiness_changed(readiness: &mut Option<watch::Receiver<bool>>) -> bool {
+    match readiness {
+        Some(signal) => signal.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
 }
 
 impl DirectEngineHost {
-    /// Start the engine, make it dispatchable, then publish it. Nothing cancels
-    /// `engine.start()`: the engine contracts make `cleanup` safe only once
-    /// `start` has returned, and `Worker` never cancels it either.
-    async fn start(
-        &self,
-        engine: EngineKind,
-        config: &WorkerConfig,
-    ) -> Result<HostedEngine, ProbeError> {
-        validate_direct_engine(&engine, config).map_err(ProbeError::NotRegistered)?;
-        let records = match engine.start(self.instance_id).await {
-            Ok(engine_config) => self
-                .discovery_records(&engine, config, &engine_config)
-                .await
-                .map_err(ProbeError::NotRegistered),
-            Err(start_error) => Err(ProbeError::NotServing(start_error)),
-        };
-        let (endpoint, model) = match records {
-            Ok(records) => records,
-            Err(probe_error) => {
-                self.cleanup(&engine).await;
-                return Err(probe_error);
-            }
-        };
-
-        let engine_cleanup = CancellationToken::new();
-        match &engine {
-            EngineKind::Llm(llm) => {
-                let adapter = Arc::new(
-                    EngineAdapter::new(llm.clone(), config.disaggregation_mode)
-                        .with_engine_cleanup(engine_cleanup.clone()),
-                );
-                self.dispatch
-                    .adapters
-                    .write()
-                    .insert(self.instance_id, adapter);
-            }
-            EngineKind::Action(action) => {
-                self.dispatch
-                    .actions
-                    .write()
-                    .insert(self.instance_id, action.clone());
-            }
-            // `validate_direct_engine` rejected it before `start`.
-            EngineKind::Raw(_) => {}
-        }
-        let mut hosted = HostedEngine {
-            engine,
-            registered: Vec::with_capacity(2),
-            engine_cleanup,
-        };
-        // The endpoint first, so routers built when the model card appears
-        // already see the instance.
-        for record in [endpoint, model] {
-            match self.drt.discovery().register_instance(record).await {
-                Ok(registered) => hosted.registered.push(registered),
-                Err(register_error) => {
-                    self.stop(hosted).await;
-                    return Err(ProbeError::NotRegistered(error(
-                        ErrorType::Backend(BackendError::Unknown),
-                        format!("register engine {}: {register_error}", self.spec.url),
-                    )));
-                }
-            }
-        }
-        tracing::info!(
-            url = %self.spec.url,
-            instance_id = self.instance_id,
-            mode = ?config.disaggregation_mode,
-            "serving engine directly"
-        );
-        Ok(hosted)
+    fn url(&self) -> &str {
+        self.target.url()
     }
 
-    /// Withdraw the engine from discovery and dispatch, then release it.
-    async fn stop(&self, hosted: HostedEngine) {
-        for record in hosted.registered.into_iter().rev() {
-            if let Err(unregister_error) = self.drt.discovery().unregister(record).await {
-                tracing::warn!(url = %self.spec.url, %unregister_error, "engine unregistration failed");
-            }
-        }
-        // Only the map `start` put this engine in: every LLM request reads
-        // `adapters`, and every session open reads `actions`.
-        match &hosted.engine {
-            EngineKind::Llm(_) => {
-                self.dispatch.adapters.write().remove(&self.instance_id);
-            }
-            EngineKind::Action(_) => {
-                self.dispatch.actions.write().remove(&self.instance_id);
-            }
-            EngineKind::Raw(_) => {}
-        }
-        hosted.engine_cleanup.cancel();
-        self.cleanup(&hosted.engine).await;
-    }
-
-    async fn cleanup(&self, engine: &EngineKind) {
-        if let Err(cleanup_error) = engine.cleanup().await {
-            tracing::warn!(url = %self.spec.url, %cleanup_error, "engine cleanup failed");
-        }
-    }
-
-    /// Probe the engine until it serves, keep it published while it serves, and
-    /// when it stops, withdraw it and probe again. Probes back off from
-    /// `REPROBE_INITIAL_DELAY` to `REPROBE_MAX_DELAY`, and so do the returns of
-    /// an engine that is lost again soon after it registers. A probe's start runs
-    /// to completion even on shutdown. Stops probing, with an error, when this
-    /// frontend rejects the configuration of an engine it has built.
+    /// The loop of the host for one engine: connect, register the entry, serve until the
+    /// connection is lost, withdraw the entry, close the connection, wait, and connect again.
+    /// Returns when `shutdown` is cancelled: at once from a `connect` or a wait, and after the
+    /// drain window from a connection that serves.
     async fn supervise(self, shutdown: CancellationToken) {
-        let mut delay = REPROBE_INITIAL_DELAY;
+        let url = self.url();
+        let mut backoff = Backoff::new();
         loop {
-            let hosted = loop {
-                let probe = match (self.factory)(&self.spec).await {
-                    Ok(build) => match single_engine(build) {
-                        Ok((engine, config)) => self.start(engine, &config).await,
-                        Err(rejected) => Err(ProbeError::NotRegistered(rejected)),
-                    },
-                    Err(build_error) => Err(ProbeError::NotServing(build_error)),
-                };
-                match probe {
-                    Ok(hosted) => break hosted,
-                    Err(ProbeError::NotServing(probe_error)) => {
-                        tracing::warn!(
-                            url = %self.spec.url,
-                            %probe_error,
-                            retry_in = ?delay,
-                            "engine is not serving yet"
-                        );
-                    }
-                    Err(ProbeError::NotRegistered(rejected))
-                        if is_configuration_error(&rejected) =>
-                    {
-                        tracing::error!(
-                            url = %self.spec.url,
-                            %rejected,
-                            "engine configuration is rejected; no longer probing it"
-                        );
-                        return;
-                    }
-                    Err(ProbeError::NotRegistered(register_error)) => {
-                        tracing::warn!(
-                            url = %self.spec.url,
-                            %register_error,
-                            retry_in = ?delay,
-                            "engine serves but could not be registered"
-                        );
+            let connected = tokio::select! {
+                biased;
+                // The `connect` is dropped. There is no connection, so no `close`.
+                _ = shutdown.cancelled() => return,
+                connected = connect_with_limit(self.plugin.as_ref(), &self.target) => connected,
+            };
+            let wait = match connected {
+                Ok(connection) => {
+                    let connection = HostedConnection::new(connection);
+                    match self.register(&connection).await {
+                        Ok(mut entry) => {
+                            backoff.reset();
+                            let stopped = self.serve(&connection, &mut entry, &shutdown).await;
+                            self.withdraw(entry).await;
+                            // Fires the calls token, which ends each open call, and then
+                            // calls `close` of the plugin.
+                            connection.close().await;
+                            if stopped {
+                                return;
+                            }
+                            backoff.next_wait()
+                        }
+                        Err(rejected) if is_configuration_error(&rejected) => {
+                            tracing::error!(
+                                %url,
+                                reason = %rejected.message(),
+                                retry_in = ?REJECTED_WAIT,
+                                "the direct host rejects the engine connection"
+                            );
+                            connection.close().await;
+                            REJECTED_WAIT
+                        }
+                        Err(register_error) => {
+                            let wait = backoff.next_wait();
+                            tracing::warn!(
+                                %url,
+                                %register_error,
+                                retry_in = ?wait,
+                                "engine serves but could not be registered"
+                            );
+                            connection.close().await;
+                            wait
+                        }
                     }
                 }
-                tokio::select! {
-                    _ = shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(delay) => {}
+                Err(connect_error) if is_configuration_error(&connect_error) => {
+                    tracing::error!(
+                        %url,
+                        %connect_error,
+                        retry_in = ?REJECTED_WAIT,
+                        "engine connect failed with a configuration error"
+                    );
+                    REJECTED_WAIT
                 }
-                delay = (delay * 2).min(REPROBE_MAX_DELAY);
-            };
-
-            let serving_since = tokio::time::Instant::now();
-            let serving = hosted.engine.clone();
-            // One `engine_lost` future per hosted engine, as the trait describes.
-            let mut engine_lost = std::pin::pin!(serving.engine_lost());
-            let lost = tokio::select! {
-                _ = shutdown.cancelled() => None,
-                lost = &mut engine_lost => Some(lost),
-            };
-            let Some(lost) = lost else {
-                // The same token starts the HTTP service's drain. The requests
-                // it has admitted, in flight here or still to be routed, need
-                // the engine until that drain ends; cleanup would fail them
-                // with no engine left to migrate to.
-                tokio::select! {
-                    _ = tokio::time::sleep(self.shutdown_drain) => {}
-                    _ = &mut engine_lost => {}
+                Err(connect_error) => {
+                    let wait = backoff.next_wait();
+                    tracing::warn!(
+                        %url,
+                        %connect_error,
+                        retry_in = ?wait,
+                        "engine is not serving yet"
+                    );
+                    wait
                 }
-                self.stop(hosted).await;
-                return;
             };
-            tracing::warn!(
-                url = %self.spec.url,
-                reason = %lost,
-                "engine stopped serving; removed it from routing"
-            );
-            self.stop(hosted).await;
-            // An engine that registers and is lost straight away would otherwise
-            // take traffic and be withdrawn once a second, indefinitely.
-            if serving_since.elapsed() >= REPROBE_MAX_DELAY {
-                delay = REPROBE_INITIAL_DELAY;
-            }
             tokio::select! {
                 _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(delay) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
-            delay = (delay * 2).min(REPROBE_MAX_DELAY);
         }
     }
 
-    /// The endpoint instance and model card a sidecar for this engine would
-    /// publish, under the engine's own instance id.
-    async fn discovery_records(
+    /// Check the connection, make its entry dispatchable, then publish it: the endpoint
+    /// record if the entry is ready, and the model card. An error leaves nothing registered;
+    /// the caller closes the connection.
+    async fn register(
         &self,
-        engine: &EngineKind,
-        config: &WorkerConfig,
-        engine_config: &EngineConfig,
-    ) -> Result<(DiscoveryInstance, DiscoveryInstance), DynamoError> {
-        let mut config = config.clone();
-        if config.model_name.is_empty() {
-            config.model_name = engine_config.model.clone();
-        }
-        let card = match engine {
-            EngineKind::Action(_) => {
-                // An action policy has no LLM artifacts for Dynamo to fetch,
-                // and serves its sessions as one aggregated worker.
-                let local_model = build_local_model(&config, engine_config, true, None).await?;
-                let mut card = local_model.into_card();
-                card.model_type = ModelType::Actions;
-                card.model_input = ModelInput::Text;
-                card.worker_type = Some(WorkerType::Aggregated);
-                card
-            }
-            EngineKind::Llm(_) | EngineKind::Raw(_) => {
-                let model_type = resolve_model_type(&config)?;
-                let (worker_type, needs) = resolve_worker_type_and_needs(&config);
-
-                let mut engine_config = engine_config.clone();
-                // As `Worker::setup_publishing`: with KV routing off, the engine is
-                // not asked for its KV event sources, so one this frontend could not
-                // subscribe to does not keep the engine from serving.
-                if config.enable_kv_routing {
-                    record_kv_event_sources(
-                        &mut engine_config.runtime_data,
-                        engine.kv_event_sources().await?,
-                        &self.spec.url,
-                    )?;
-                }
-                let local_model = build_local_model(&config, &engine_config, false, None).await?;
-                let mut card = local_model.into_card();
-                card.model_type = model_type;
-                card.model_input = config.model_input;
-                card.worker_type = Some(worker_type);
-                card.needs = needs;
-                card
-            }
+        connection: &HostedConnection,
+    ) -> Result<RegisteredEntry, DynamoError> {
+        let url = self.url();
+        let instance_id = self.target.instance_id;
+        let accepted = accept(HostKind::Direct, connection.entries())?;
+        let reports = CapabilityReport::for_connection(&self.engine, &self.target, &accepted);
+        // An entry is taken apart before the first await: this future goes to another
+        // thread, and a reference to an entry cannot.
+        let Accepted { served, off } = accepted;
+        drop(off);
+        let Entry {
+            mut description,
+            serving,
+            readiness,
+            kv_events,
+            ..
+        } = served;
+        let EntryServing::Tokens(serving) = serving else {
+            return Err(invalid_argument(format!(
+                "the direct host serves the tokens payload; the payload of entry '{}' is {NOT_BUILT}",
+                description.endpoint_name()
+            )));
         };
 
-        let component = config
-            .disaggregation_mode
-            .registration_component(&config.component)
-            .to_string();
+        self.options.apply(&mut description.worker);
+        if description.worker.model_name.is_empty() {
+            description.worker.model_name = description.model.clone();
+        }
+        let model_type = resolve_model_type(&description.worker)?;
+        let (worker_type, needs) = resolve_worker_type_and_needs(&description.worker);
+        // With KV routing off the router subscribes to no publisher, so the host does not
+        // read the sources of the entry.
+        if description.worker.enable_kv_routing {
+            record_kv_event_sources(&mut description.runtime_data, kv_events, url)?;
+        }
+        let mut card = build_local_model(&description).await?.into_card();
+        card.model_type = model_type;
+        card.model_input = description.worker.model_input;
+        card.worker_type = Some(worker_type);
+        card.needs = needs;
+
+        let role = description.role();
+        let worker = &description.worker;
+        let component = role.registration_component(&worker.component).to_string();
         let endpoint = DiscoveryInstance::Endpoint(Instance {
-            namespace: config.namespace.clone(),
+            namespace: worker.namespace.clone(),
             component: component.clone(),
-            endpoint: config.endpoint.clone(),
-            instance_id: self.instance_id,
-            transport: TransportType::Direct(self.spec.url.clone()),
+            endpoint: worker.endpoint.clone(),
+            instance_id,
+            transport: TransportType::Direct(url.to_string()),
             device_type: None,
             request_plane_codec: None,
         });
         let model = model_card_instance(
-            config.namespace,
+            worker.namespace.clone(),
             component,
-            config.endpoint,
+            worker.endpoint.clone(),
             &card,
-            self.instance_id,
+            instance_id,
         )
         .map_err(|card_error| {
             error(
@@ -681,70 +585,161 @@ impl DirectEngineHost {
                 format!("model card: {card_error}"),
             )
         })?;
-        Ok((endpoint, model))
-    }
-}
 
-/// Why a probe did not leave its engine serving. An engine that was started
-/// is released either way.
-enum ProbeError {
-    /// The engine could not be built, or `engine.start()` failed: it does not
-    /// serve yet.
-    NotServing(DynamoError),
-    /// The engine was built, but this frontend could not register it.
-    NotRegistered(DynamoError),
-}
-
-/// Check an engine this frontend built before starting it. As the sidecar
-/// `Worker` checks, an `LLMEngine` needs token input, since only the token
-/// pipeline's requests have a direct dispatch to reach it. An action engine
-/// serves its sessions as one aggregated worker.
-fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<(), DynamoError> {
-    match engine {
-        EngineKind::Llm(_) => validate_llm_model_input(config.model_input),
-        EngineKind::Action(_) if config.disaggregation_mode != DisaggregationMode::Aggregated => {
-            Err(error(
-                ErrorType::Backend(BackendError::InvalidArgument),
-                format!(
-                    "an action engine serves aggregated only; got {:?}",
-                    config.disaggregation_mode
-                ),
-            ))
+        // The call wrapper ends each open call of the entry when the calls token of the
+        // connection fires.
+        let adapter = EngineAdapter::new(serving, role)
+            .with_release_requests(description.release == ReleaseRule::EncoderResult)
+            .with_calls_token(connection.calls_token());
+        self.dispatch
+            .adapters
+            .write()
+            .insert(instance_id, Arc::new(adapter));
+        let mut entry = RegisteredEntry {
+            card: None,
+            endpoint,
+            placed: Some(false),
+            readiness,
+        };
+        // The endpoint first, so routers built when the model card appears
+        // already see the instance. An entry that is not ready has its card only.
+        let ready = entry.is_ready();
+        let registered = async {
+            if ready {
+                let discovery = self.drt.discovery();
+                discovery.register_instance(entry.endpoint.clone()).await?;
+                entry.placed = Some(true);
+            }
+            entry.card = Some(self.drt.discovery().register_instance(model).await?);
+            anyhow::Ok(())
         }
-        EngineKind::Action(_) => Ok(()),
-        EngineKind::Raw(_) => Err(error(
-            ErrorType::Backend(BackendError::InvalidArgument),
-            "a RawEngine is not served in direct mode",
-        )),
+        .await;
+        if let Err(register_error) = registered {
+            self.withdraw(entry).await;
+            return Err(error(
+                ErrorType::Backend(BackendError::Unknown),
+                format!("register engine {url}: {register_error}"),
+            ));
+        }
+        tracing::info!(
+            %url,
+            instance_id,
+            mode = ?role,
+            ready,
+            "serving engine directly"
+        );
+        for report in reports {
+            report.log();
+        }
+        Ok(entry)
     }
-}
 
-/// The one engine a spec's build serves. The direct host registers one engine
-/// per spec, so a build of several engines, of none, or of a node that serves
-/// no engine is a configuration error.
-fn single_engine(build: EngineBuild) -> Result<(EngineKind, WorkerConfig), DynamoError> {
-    let rejected =
-        |message: String| error(ErrorType::Backend(BackendError::InvalidArgument), message);
-    match build {
-        EngineBuild::Engines(mut engines) if engines.len() == 1 => Ok(engines.remove(0)),
-        EngineBuild::Engines(engines) => Err(rejected(format!(
-            "direct mode serves one engine per --engine-url; this one built {}",
-            engines.len()
-        ))),
-        EngineBuild::Node(_) => Err(rejected(
-            "this --engine-url is a node that serves no engine, such as a follower of a \
-             multi-node engine; list only the engine's leader"
-                .to_string(),
-        )),
+    /// Keep the placement of the entry true to its readiness, until the connection is lost
+    /// or the host stops. True if the host stopped: the entry then served for the drain
+    /// window first.
+    async fn serve(
+        &self,
+        connection: &HostedConnection,
+        entry: &mut RegisteredEntry,
+        shutdown: &CancellationToken,
+    ) -> bool {
+        // One `lost` future for the connection.
+        let mut lost = std::pin::pin!(connection.lost());
+        // False once the plugin dropped the sender of the readiness signal.
+        let mut follows = entry.readiness.is_some();
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    // The same token starts the HTTP service's drain. The requests
+                    // it has admitted, in flight here or still to be routed, need
+                    // the engine until that drain ends; `close` would fail them
+                    // with no engine left to migrate to.
+                    tokio::select! {
+                        _ = tokio::time::sleep(self.shutdown_drain) => {}
+                        _ = &mut lost => {}
+                    }
+                    return true;
+                }
+                reason = &mut lost => {
+                    tracing::warn!(
+                        url = %self.url(),
+                        %reason,
+                        "engine stopped serving; removed it from routing"
+                    );
+                    return false;
+                }
+                changed = readiness_changed(&mut entry.readiness), if follows => {
+                    if !changed {
+                        follows = false;
+                        continue;
+                    }
+                }
+                _ = tokio::time::sleep(PLACEMENT_RETRY_INTERVAL), if entry.placed.is_none() => {}
+            }
+            self.place(entry).await;
+        }
     }
-}
 
-/// Whether this frontend rejects the configuration of an engine it has built.
-fn is_configuration_error(error: &DynamoError) -> bool {
-    matches!(
-        error.error_type(),
-        ErrorType::InvalidArgument | ErrorType::Backend(BackendError::InvalidArgument)
-    )
+    /// Make discovery true to the readiness of the entry: its endpoint record is in
+    /// discovery while the entry is ready. A call of discovery that fails leaves the
+    /// placement unknown, and [`serve`](Self::serve) calls this again after
+    /// [`PLACEMENT_RETRY_INTERVAL`].
+    async fn place(&self, entry: &mut RegisteredEntry) {
+        let ready = entry.is_ready();
+        if entry.placed == Some(ready) {
+            return;
+        }
+        let discovery = self.drt.discovery();
+        let result = if ready {
+            discovery
+                .register_instance(entry.endpoint.clone())
+                .await
+                .map(drop)
+        } else {
+            discovery.unregister(entry.endpoint.clone()).await
+        };
+        match result {
+            Ok(()) => {
+                entry.placed = Some(ready);
+                if ready {
+                    tracing::info!(url = %self.url(), "engine is ready; routers place requests on it");
+                } else {
+                    tracing::info!(
+                        url = %self.url(),
+                        "engine is not ready; removed it from placement, its open requests continue"
+                    );
+                }
+            }
+            Err(placement_error) => {
+                entry.placed = None;
+                tracing::warn!(
+                    url = %self.url(),
+                    ready,
+                    %placement_error,
+                    "engine placement could not be changed; trying again"
+                );
+            }
+        }
+    }
+
+    /// Withdraw the entry from discovery and from the dispatch: the model card, the
+    /// endpoint record, then the call wrapper. A request that a router sends after this
+    /// finds no engine here.
+    async fn withdraw(&self, entry: RegisteredEntry) {
+        let discovery = self.drt.discovery();
+        // Also when the placement is unknown: the record can be in discovery.
+        let endpoint = (entry.placed != Some(false)).then_some(entry.endpoint);
+        for record in entry.card.into_iter().chain(endpoint) {
+            if let Err(unregister_error) = discovery.unregister(record).await {
+                tracing::warn!(url = %self.url(), %unregister_error, "engine unregistration failed");
+            }
+        }
+        self.dispatch
+            .adapters
+            .write()
+            .remove(&self.target.instance_id);
+    }
 }
 
 /// Name the engine's ZMQ KV-event publishers in its runtime data, by rank, so
@@ -881,411 +876,182 @@ fn error(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
         .build()
 }
 
-/// The reason of an error that carries no classification: what
-/// `DynamoError::msg` and the conversion from a plain `std::error::Error`
-/// build, as `Internal`.
-const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
-
-/// The error the router gets for an action session its engine failed to open.
-///
-/// An engine types its errors `Backend(..)`, and the router's fault detection
-/// reads top-level types: it reports the instance down for `CannotConnect`,
-/// `Disconnected`, `ConnectionTimeout` and `ResponseTimeout`, passes it over
-/// for about a second for `WorkerOverloaded`, and does nothing to it for
-/// `Cancelled`. So each of those backend errors becomes its top-level type,
-/// with the engine's error as its cause, and the route span records that type
-/// too.
-///
-/// An error with no classification is reported as the request plane reports a
-/// failure before the stream, as `CannotConnect`, so that an engine that fails
-/// sessions without saying why does not keep its share of new ones. That is
-/// `Unknown`, `Backend(Unknown)`, and any error with [`UNCLASSIFIED_REASON`].
-///
-/// Every other error passes unchanged: one that is already top-level,
-/// `Backend(EngineShutdown)` and `Backend(StreamIncomplete)`, which the router
-/// reports an instance down for as they are, and `Internal` with another
-/// reason, which is also what a builder given no type builds.
-///
-/// The mapping reads the `Backend(..)` type only, which is how this crate
-/// has engines type their errors. A canonical class is top-level whatever its
-/// reason: `Unavailable` with `backend.cannot_connect` passes unchanged, and
-/// the router does not report an instance down for it.
-fn action_session_open_error(setup_error: DynamoError) -> DynamoError {
-    // Read once: `error_type` checks the error's class against its reason.
-    let engine_type = setup_error.error_type();
-    let unclassified = matches!(
-        engine_type,
-        ErrorType::Unknown | ErrorType::Backend(BackendError::Unknown)
-    ) || setup_error.reason().as_str() == UNCLASSIFIED_REASON;
-    if unclassified {
-        return pre_stream_failure_error(StreamPrologueError::new(
-            setup_error.to_string(),
-            setup_error,
-        ));
-    }
-    let fault = match engine_type {
-        ErrorType::Backend(BackendError::CannotConnect) => ErrorType::CannotConnect,
-        ErrorType::Backend(BackendError::Disconnected) => ErrorType::Disconnected,
-        ErrorType::Backend(BackendError::ConnectionTimeout) => ErrorType::ConnectionTimeout,
-        ErrorType::Backend(BackendError::ResponseTimeout) => ErrorType::ResponseTimeout,
-        ErrorType::Backend(BackendError::WorkerOverloaded) => ErrorType::WorkerOverloaded,
-        ErrorType::Backend(BackendError::Cancelled) => ErrorType::Cancelled,
-        _ => return setup_error,
-    };
-    DynamoError::builder()
-        .error_type(fault)
-        .message(setup_error.message().to_string())
-        .cause(setup_error)
-        .build()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    use crate::disagg::DisaggregationMode;
+    use std::sync::OnceLock;
 
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_model_card::model_type::ModelInput;
     use dynamo_runtime::Runtime;
     use dynamo_runtime::discovery::DiscoveryQuery;
     use dynamo_runtime::distributed::DistributedConfig;
-    use futures::stream::BoxStream;
-    use futures::{FutureExt, StreamExt};
-    use tokio::sync::Notify;
+    use futures::StreamExt;
+    use tokio::time::Instant;
 
     use super::*;
-    use crate::engine::{GenerateContext, LLMEngine, LlmRegistration, chunk};
+    use crate::connection::{EngineConnection, EngineProviderError, Shapes, TokenDescription};
+    use crate::disagg::DisaggregationMode;
+    use crate::error::{cannot_connect, engine_shutdown};
+    use crate::host::accept::{
+        MORE_THAN_ONE_ENTRY, NO_ENTRIES, PUSHED_KV_EVENTS_ON_THE_DIRECT_HOST,
+    };
+    use crate::host::limits::{CLOSE_LIMIT, CONNECT_TIMER_MARGIN, FIRST_WAIT};
+    use crate::testing::{FakeEntry, FakePlugin, tokens_serving};
 
     const MODEL: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
     );
     const A: &str = "http://127.0.0.1:30001";
+    /// The engine type of the tests. The capability report names the engine by it.
+    const ENGINE: &str = "fake";
     /// Tokens per KV block, as the engines report it.
-    const BLOCK_SIZE: usize = 16;
+    const BLOCK_SIZE: u32 = 16;
+    /// How long a test waits for the host, on the clock of tokio. It is longer than the waits
+    /// of the host that a test with a paused clock passes.
+    const TEST_LIMIT: Duration = Duration::from_secs(300);
 
-    /// What the test controls about one listed engine, across incarnations.
-    #[derive(Default)]
-    struct EngineState {
-        up: AtomicBool,
-        lost: Notify,
-        cleanups: AtomicUsize,
-        starts: AtomicUsize,
-        /// Advertise an in-process KV-event source, which a frontend rejects.
-        kv_push: AtomicBool,
-        /// The ZMQ KV-event publisher to advertise, if any.
-        kv_events: Option<String>,
-        /// When each `start` was called.
-        started_at: parking_lot::Mutex<Vec<tokio::time::Instant>>,
-        /// Report the engine lost as soon as it registers.
-        flaps: AtomicBool,
-        /// Fail every request before its response stream, as an engine that
-        /// cannot be reached does.
-        refuses: AtomicBool,
-        /// Never open a response stream.
-        stalls: AtomicBool,
-    }
-
-    /// One incarnation of a listed engine: answers every request with one token.
-    struct FakeEngine {
-        state: Arc<EngineState>,
-    }
-
-    fn fake_factory(state: &Arc<EngineState>, config: WorkerConfig) -> DirectEngineFactory {
-        let state = state.clone();
-        Arc::new(move |_: &DirectEngineSpec| {
-            let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine {
-                state: state.clone(),
+    /// The entry of the engine of a test: the model of the tests, and the facts that an
+    /// engine reports for it.
+    fn entry() -> FakeEntry {
+        FakeEntry::tokens().describe(|description| {
+            description.model = MODEL.to_string();
+            description.served_model_name = Some("direct-test-model".to_string());
+            description.tokens = Some(TokenDescription {
+                kv_cache_block_size: Some(BLOCK_SIZE),
+                context_length: Some(4096),
+                ..TokenDescription::default()
             });
-            futures::future::ready(Ok(EngineBuild::one(
-                EngineKind::Llm(engine),
-                config.clone(),
-            )))
-            .boxed()
         })
     }
 
-    #[async_trait]
-    impl LLMEngine for FakeEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            self.state.starts.fetch_add(1, Ordering::SeqCst);
-            self.state
-                .started_at
-                .lock()
-                .push(tokio::time::Instant::now());
-            if !self.state.up.load(Ordering::SeqCst) {
-                return Err(error(
-                    ErrorType::Backend(BackendError::CannotConnect),
-                    "engine is down",
-                ));
-            }
-            Ok(EngineConfig {
-                model: MODEL.to_string(),
-                served_model_name: Some("direct-test-model".to_string()),
-                llm: Some(LlmRegistration {
-                    kv_cache_block_size: Some(BLOCK_SIZE as u32),
-                    context_length: Some(4096),
-                    ..LlmRegistration::default()
-                }),
-                ..EngineConfig::default()
-            })
-        }
-
-        async fn generate(
-            &self,
-            _request: PreprocessedRequest,
-            _ctx: GenerateContext,
-        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
-            if self.state.refuses.load(Ordering::SeqCst) {
-                return Err(error(
-                    ErrorType::Backend(BackendError::CannotConnect),
-                    "engine is unreachable",
-                ));
-            }
-            if self.state.stalls.load(Ordering::SeqCst) {
-                std::future::pending::<()>().await;
-            }
-            Ok(futures::stream::iter([Ok(chunk::token(1)), Ok(LLMEngineOutput::stop())]).boxed())
-        }
-
-        async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
-            if self.state.kv_push.load(Ordering::SeqCst) {
-                return Ok(vec![KvEventSource::Push {
-                    on_ready: Box::new(|_| Ok(())),
-                    dp_rank: 0,
-                }]);
-            }
-            Ok(self
-                .state
-                .kv_events
-                .iter()
-                .map(|endpoint| KvEventSource::Zmq {
-                    endpoint: endpoint.clone(),
-                    topic: String::new(),
-                    dp_rank: 0,
-                    image_token_id: None,
-                    heartbeat_timeout: None,
-                    idempotent_stores: false,
-                })
-                .collect())
-        }
-
-        async fn engine_lost(&self) -> DynamoError {
-            if !self.state.flaps.load(Ordering::SeqCst) {
-                self.state.lost.notified().await;
-            }
-            error(
-                ErrorType::Backend(BackendError::EngineShutdown),
-                "engine stopped",
-            )
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            self.state.cleanups.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
+    /// An engine that is up. Its connection has the one entry of [`entry`].
+    fn engine() -> FakePlugin {
+        FakePlugin::new().with_entries([entry()])
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn an_engine_lost_soon_after_it_registers_keeps_backing_off() {
-        let drt = DistributedRuntime::new(
-            Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
-        )
-        .await
-        .unwrap();
-        // `A` starts and registers, then reports itself lost straight away.
-        let state = Arc::new(EngineState {
-            up: AtomicBool::new(true),
-            flaps: AtomicBool::new(true),
-            ..EngineState::default()
-        });
-        let spec = DirectEngineSpec { url: A.to_string() };
-        serve_direct_engines(
-            &drt,
-            vec![spec],
-            fake_factory(&state, WorkerConfig::default()),
-        )
-        .await
-        .unwrap();
-        let started = |count: usize| {
-            let state = state.clone();
-            async move {
-                tokio::time::timeout(Duration::from_secs(600), async {
-                    while state.started_at.lock().len() < count {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("the engine must be probed again");
-                state.started_at.lock().clone()
-            }
-        };
-
-        // Each return waits twice as long as the one before.
-        let starts = started(4).await;
-        let waits: Vec<Duration> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        for (wait, at_least) in waits.iter().zip([1, 2, 4]) {
-            assert!(
-                *wait >= Duration::from_secs(at_least),
-                "returns must back off: {waits:?}"
-            );
-        }
-
-        // Once the engine has served for a while, the delay starts over.
-        state.flaps.store(false, Ordering::SeqCst);
-        let serving = started(5).await.len();
-        tokio::time::sleep(REPROBE_MAX_DELAY).await;
-        let lost_at = tokio::time::Instant::now();
-        state.lost.notify_one();
-        let returned_at = started(serving + 1).await[serving];
-        assert!(
-            returned_at - lost_at < REPROBE_INITIAL_DELAY * 2,
-            "an engine that served for {REPROBE_MAX_DELAY:?} must be probed after the initial delay"
-        );
-        drt.shutdown();
-    }
-
-    #[tokio::test]
-    async fn an_engine_whose_configuration_is_rejected_is_not_probed_again() {
-        let drt = DistributedRuntime::new(
-            Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
-        )
-        .await
-        .unwrap();
-        // `A` starts, but advertises KV events a frontend cannot subscribe to.
-        let state = Arc::new(EngineState {
-            up: AtomicBool::new(true),
-            kv_push: AtomicBool::new(true),
-            ..EngineState::default()
-        });
-        let spec = DirectEngineSpec { url: A.to_string() };
-        let dispatch = serve_direct_engines(
-            &drt,
-            vec![spec],
-            fake_factory(&state, WorkerConfig::default()),
-        )
-        .await
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), dispatch.stopped())
-            .await
-            .expect("a rejected engine must not be probed again");
-        assert_eq!(state.starts.load(Ordering::SeqCst), 1);
-        assert_eq!(state.cleanups.load(Ordering::SeqCst), 1);
-        drt.shutdown();
-    }
-
-    #[tokio::test]
-    async fn kv_event_sources_are_not_asked_for_with_kv_routing_off() {
-        let drt = DistributedRuntime::new(
-            Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
-        )
-        .await
-        .unwrap();
-        // `A` advertises KV events a frontend cannot subscribe to, which a
-        // frontend that routes by KV events rejects.
-        let state = Arc::new(EngineState {
-            up: AtomicBool::new(true),
-            kv_push: AtomicBool::new(true),
-            ..EngineState::default()
-        });
-        let spec = DirectEngineSpec { url: A.to_string() };
-        let config = WorkerConfig {
-            enable_kv_routing: false,
-            ..WorkerConfig::default()
-        };
-        let endpoint = DiscoveryQuery::Endpoint {
-            namespace: config.namespace.clone(),
-            component: config.component.clone(),
-            endpoint: config.endpoint.clone(),
-        };
-        serve_direct_engines(&drt, vec![spec], fake_factory(&state, config))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while drt
-                .discovery()
-                .list(endpoint.clone())
-                .await
-                .unwrap()
-                .is_empty()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the engine must serve without KV events");
-        drt.shutdown();
-    }
-
-    /// The engine's own constructor contacts it, so a build fails while the
-    /// engine is down, or while it reports a setting its sidecar would not
-    /// run with. A restart of the engine changes either, so it is built again.
-    #[tokio::test(start_paused = true)]
-    async fn an_engine_that_cannot_be_built_yet_is_built_again() {
-        let drt = DistributedRuntime::new(
-            Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
-        )
-        .await
-        .unwrap();
-        let state = Arc::new(EngineState::default());
-        state.up.store(true, Ordering::SeqCst);
-        let builds = Arc::new(AtomicUsize::new(0));
-        let serving = fake_factory(&state, WorkerConfig::default());
-        let factory_builds = builds.clone();
-        let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
-            let failed = match factory_builds.fetch_add(1, Ordering::SeqCst) {
-                0 => error(
-                    ErrorType::Backend(BackendError::CannotConnect),
-                    "engine is not up",
-                ),
-                1 => error(
-                    ErrorType::Backend(BackendError::InvalidArgument),
-                    "engine reports a setting its sidecar would not run with",
-                ),
-                _ => return serving(spec),
-            };
-            futures::future::ready(Err(failed)).boxed()
-        });
-        let endpoint = DiscoveryQuery::Endpoint {
+    /// The frontend's settings in the tests: the namespace that the queries of the tests read.
+    fn options() -> DirectEngineOptions {
+        DirectEngineOptions {
             namespace: WorkerConfig::default().namespace,
-            component: WorkerConfig::default().component,
-            endpoint: WorkerConfig::default().endpoint,
+            model_path: None,
+        }
+    }
+
+    fn specs(urls: &[&str]) -> Vec<DirectEngineSpec> {
+        urls.iter()
+            .map(|url| DirectEngineSpec {
+                url: url.to_string(),
+            })
+            .collect()
+    }
+
+    async fn runtime() -> DistributedRuntime {
+        DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Host the engine of `fake` at `url`.
+    async fn host_at(
+        drt: &DistributedRuntime,
+        fake: &FakePlugin,
+        url: &str,
+    ) -> Arc<DirectDispatch> {
+        serve_direct_engines(
+            drt,
+            specs(&[url]),
+            Arc::new(fake.clone()),
+            ENGINE,
+            EngineParameters::empty(),
+            options(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Host the engine of `fake` at [`A`].
+    async fn host(drt: &DistributedRuntime, fake: &FakePlugin) -> Arc<DirectDispatch> {
+        host_at(drt, fake, A).await
+    }
+
+    /// The error of a start of the host that fails.
+    fn start_error(result: Result<Arc<DirectDispatch>, DynamoError>) -> DynamoError {
+        match result {
+            Ok(_) => panic!("the host must not start"),
+            Err(refused) => refused,
+        }
+    }
+
+    /// The endpoint records of the engines in the discovery of `drt`: the placement of their
+    /// entries.
+    async fn endpoint_records(drt: &DistributedRuntime) -> Vec<Instance> {
+        let worker = WorkerConfig::default();
+        let query = DiscoveryQuery::Endpoint {
+            namespace: worker.namespace,
+            component: worker.component,
+            endpoint: worker.endpoint,
         };
-        serve_direct_engines(&drt, vec![DirectEngineSpec { url: A.to_string() }], factory)
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while drt
-                .discovery()
-                .list(endpoint.clone())
-                .await
-                .unwrap()
-                .is_empty()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let records = drt.discovery().list(query).await.unwrap();
+        records
+            .into_iter()
+            .filter_map(|record| match record {
+                DiscoveryInstance::Endpoint(instance) => Some(instance),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The model cards in the discovery of `drt`.
+    async fn cards(drt: &DistributedRuntime) -> Vec<ModelDeploymentCard> {
+        let records = drt.discovery().list(DiscoveryQuery::AllModels).await;
+        records
+            .unwrap()
+            .iter()
+            .map(|card| card.deserialize_model::<ModelDeploymentCard>().unwrap())
+            .collect()
+    }
+
+    /// Wait until `condition` holds. The sleep is short, so that a test with a paused clock
+    /// does not pass a wait of the host.
+    async fn until(what: &str, condition: impl Fn() -> bool) {
+        tokio::time::timeout(TEST_LIMIT, async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("the engine must be built again and served");
-        assert_eq!(builds.load(Ordering::SeqCst), 3);
-        drt.shutdown();
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
     }
 
-    /// A dispatch that hosts one engine, and a request routed to that engine.
-    fn dispatch_to(state: EngineState) -> (DirectDispatch, AddressedRequest<PreprocessedRequest>) {
-        let engine = Arc::new(FakeEngine {
-            state: Arc::new(state),
-        });
-        let dispatch = DirectDispatch::default();
-        dispatch.adapters.write().insert(
-            instance_id_for_url(A),
-            Arc::new(EngineAdapter::new(engine, DisaggregationMode::Aggregated)),
-        );
+    /// Wait until the discovery of `drt` has `count` endpoint records of the engines.
+    async fn until_placed(drt: &DistributedRuntime, count: usize) {
+        tokio::time::timeout(TEST_LIMIT, async {
+            while endpoint_records(drt).await.len() != count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {count} endpoint records"));
+    }
+
+    /// Wait until the discovery of `drt` has `count` model cards.
+    async fn until_cards(drt: &DistributedRuntime, count: usize) {
+        tokio::time::timeout(TEST_LIMIT, async {
+            while cards(drt).await.len() != count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {count} model cards"));
+    }
+
+    /// A request that a router addressed to the engine at [`A`].
+    fn routed_request() -> AddressedRequest<PreprocessedRequest> {
         let request = PreprocessedRequest::builder()
             .model("direct-test-model".to_string())
             .token_ids(vec![1, 2, 3])
@@ -1303,15 +1069,311 @@ mod tests {
             device_type: None,
             request_plane_codec: None,
         };
-        (dispatch, AddressedRequest::for_instance(request, instance))
+        AddressedRequest::for_instance(request, instance)
+    }
+
+    /// A dispatch that hosts the engine of `fake`, and a request routed to that engine.
+    async fn dispatch_to(
+        fake: &FakePlugin,
+    ) -> (DirectDispatch, AddressedRequest<PreprocessedRequest>) {
+        let target = EngineTarget::new(A, HostKind::Direct, WorkerConfig::default());
+        let connection = fake.connect(&target).await.expect("the fake engine is up");
+        let entry = connection.entries().pop().expect("one tokens entry");
+        let dispatch = DirectDispatch::default();
+        dispatch.adapters.write().insert(
+            instance_id_for_url(A),
+            Arc::new(EngineAdapter::new(
+                tokens_serving(&entry),
+                DisaggregationMode::Aggregated,
+            )),
+        );
+        (dispatch, routed_request())
+    }
+
+    /// Send one request to the engine at [`A`] through `dispatch`, and give the items of its
+    /// stream. The call must end.
+    async fn call(dispatch: &DirectDispatch) -> Vec<Annotated<LLMEngineOutput>> {
+        let stream = dispatch
+            .generate(Context::new(routed_request()))
+            .await
+            .expect("the engine takes the request");
+        tokio::time::timeout(Duration::from_secs(5), stream.collect())
+            .await
+            .expect("the call did not end")
+    }
+
+    /// The class of the error of a request that the dispatch did not give to an engine.
+    async fn refused_call(dispatch: &DirectDispatch) -> Option<ErrorType> {
+        let Err(refused) = dispatch.generate(Context::new(routed_request())).await else {
+            panic!("no engine serves the request");
+        };
+        refused
+            .downcast_ref::<DynamoError>()
+            .map(DynamoError::error_type)
+    }
+
+    /// The log of the thread of the test, at the level info and above, until it is dropped.
+    /// A test with the default runtime runs the tasks of the host on that thread.
+    struct CapturedLog {
+        bytes: Arc<parking_lot::Mutex<Vec<u8>>>,
+        _subscriber: tracing::subscriber::DefaultGuard,
+        _interest: tracing::Dispatch,
+    }
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8(self.bytes.lock().clone()).unwrap()
+        }
+
+        /// The lines of the log that have `text`.
+        fn lines_with(&self, text: &str) -> Vec<String> {
+            self.text()
+                .lines()
+                .filter(|line| line.contains(text))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    fn capture_log() -> CapturedLog {
+        // A second dispatcher makes tracing ask each one if it wants an event. With one
+        // dispatcher, a test of a different thread can turn the event of this test off.
+        static IDLE_DISPATCHER: OnceLock<tracing::Dispatch> = OnceLock::new();
+        IDLE_DISPATCHER
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
+        #[derive(Clone)]
+        struct Captured(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let bytes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let writer = Captured(bytes.clone());
+        let interest = crate::test_utils::tracing_interest_guard();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        CapturedLog {
+            bytes,
+            _subscriber: tracing::subscriber::set_default(subscriber),
+            _interest: interest,
+        }
+    }
+
+    /// Host an engine whose connection has `entries`, until the host closes that connection.
+    /// The host must register nothing. Gives the reason that the host logged.
+    async fn rejection(entries: impl IntoIterator<Item = FakeEntry>) -> String {
+        let drt = runtime().await;
+        let fake = FakePlugin::new().with_entries(entries);
+        let log = capture_log();
+        let dispatch = host(&drt, &fake).await;
+        until("the host closes the connection", || fake.closes() >= 1).await;
+
+        assert_eq!(fake.order(), ["connect", "close"]);
+        assert!(endpoint_records(&drt).await.is_empty());
+        assert!(cards(&drt).await.is_empty());
+        assert!(dispatch.adapters.read().is_empty());
+        drt.shutdown();
+        tokio::time::timeout(TEST_LIMIT, dispatch.stopped())
+            .await
+            .expect("a shutdown ends the wait of the host");
+
+        let rejections = log.lines_with("the direct host rejects the engine connection");
+        assert_eq!(rejections.len(), 1, "{}", log.text());
+        let line = &rejections[0];
+        assert!(line.contains("ERROR"), "{line}");
+        assert!(line.contains(&format!("url={A}")), "{line}");
+        assert!(line.contains("retry_in=30s"), "{line}");
+        let reason = line.split_once("reason=").expect("the reason").1;
+        reason
+            .split_once(" retry_in=")
+            .expect("the wait")
+            .0
+            .to_string()
+    }
+
+    // The engine connects and registers, and its connection is lost at once. A connection
+    // that registers sets the wait to 1 s, so the host connects again 1 s after each loss.
+    // A `connect` that fails makes the next wait two times as long.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_registers_sets_the_wait_to_one_second() {
+        let drt = runtime().await;
+        let fake = engine();
+        fake.lose_new_connections(Some(engine_shutdown("engine stopped")));
+        host(&drt, &fake).await;
+
+        until("the engine connects four times", || fake.connects() >= 4).await;
+        let returns = fake.connects();
+        let times = fake.connect_times();
+        for pair in times.windows(2) {
+            let wait = pair[1] - pair[0];
+            assert!(
+                wait >= FIRST_WAIT && wait < FIRST_WAIT * 2,
+                "each return comes after the first wait: {wait:?}"
+            );
+        }
+
+        // The engine goes down. Its last connection registered, so the wait after that
+        // loss is the first wait, and each `connect` that fails doubles it.
+        fake.set_up(false);
+        until("three connects fail", || fake.connects() >= returns + 3).await;
+        let times = fake.connect_times();
+        let last_return = times[returns] - times[returns - 1];
+        assert!(
+            last_return >= FIRST_WAIT && last_return < FIRST_WAIT * 2,
+            "{last_return:?}"
+        );
+        assert_eq!(times[returns + 1] - times[returns], FIRST_WAIT * 2);
+        assert_eq!(times[returns + 2] - times[returns + 1], FIRST_WAIT * 4);
+        assert_eq!(
+            fake.closes(),
+            returns,
+            "one `close` for each connection that was lost"
+        );
+        drt.shutdown();
+    }
+
+    // The engine is down. The waits between the `connect` calls are 1 s, then double, and 30 s
+    // at most. After a connection registers, the wait starts at 1 s again.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_doubles_to_thirty_seconds_and_starts_again_when_a_connection_registers() {
+        let drt = runtime().await;
+        let fake = engine();
+        fake.set_up(false);
+        host(&drt, &fake).await;
+
+        until("eight connects fail", || fake.connects() >= 8).await;
+        let times = fake.connect_times();
+        let waits: Vec<Duration> = times[..8]
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30].map(Duration::from_secs));
+        assert_eq!(
+            fake.closes(),
+            0,
+            "a `connect` that fails gives nothing to close"
+        );
+
+        fake.set_up(true);
+        until_placed(&drt, 1).await;
+        let registered = fake.connects();
+        assert_eq!(registered, 9);
+
+        // The engine goes down and its connection is lost.
+        fake.set_up(false);
+        let lost_at = Instant::now();
+        fake.lose(engine_shutdown("engine stopped"));
+        until("three more connects fail", || {
+            fake.connects() >= registered + 3
+        })
+        .await;
+        let times = fake.connect_times();
+        let first = times[registered] - lost_at;
+        assert!(first >= FIRST_WAIT && first < FIRST_WAIT * 2, "{first:?}");
+        assert_eq!(times[registered + 1] - times[registered], FIRST_WAIT * 2);
+        assert_eq!(
+            times[registered + 2] - times[registered + 1],
+            FIRST_WAIT * 4
+        );
+        drt.shutdown();
+    }
+
+    // `A` connects, but its plugin pushes KV events, which a frontend cannot subscribe to.
+    // The host rejects the connection: it closes it one time, registers nothing, and connects
+    // again after 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_connection_is_closed_and_connected_again_after_thirty_seconds() {
+        let drt = runtime().await;
+        let fake = FakePlugin::new().with_entries([entry().with_pushed_kv_events(0)]);
+        let dispatch = host(&drt, &fake).await;
+
+        until("the host connects again", || fake.connects() >= 2).await;
+        assert_eq!(fake.order()[..3], ["connect", "close", "connect"]);
+        let times = fake.connect_times();
+        assert_eq!(times[1] - times[0], REJECTED_WAIT);
+        assert_eq!(REJECTED_WAIT, Duration::from_secs(30));
+        assert!(endpoint_records(&drt).await.is_empty());
+        assert!(cards(&drt).await.is_empty());
+        assert!(dispatch.adapters.read().is_empty());
+        assert_eq!(fake.pushed_publishers(), 0);
+        drt.shutdown();
+    }
+
+    // `A` has a KV event source that a frontend cannot subscribe to, which a frontend that
+    // routes by KV events rejects. With KV routing off the host does not read the sources:
+    // the engine serves, and the report says that the KV events are off.
+    #[tokio::test]
+    async fn kv_event_sources_are_ignored_with_kv_routing_off() {
+        let drt = runtime().await;
+        let fake = FakePlugin::new().with_entries([entry()
+            .with_pushed_kv_events(0)
+            .describe(|description| description.worker.enable_kv_routing = false)]);
+        let log = capture_log();
+        host(&drt, &fake).await;
+
+        until_placed(&drt, 1).await;
+        let card = cards(&drt).await.remove(0);
+        assert!(
+            !card
+                .runtime_config
+                .runtime_data
+                .contains_key(DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY)
+        );
+        assert_eq!(fake.pushed_publishers(), 0);
+        let reports = log.lines_with("capability report");
+        assert_eq!(reports.len(), 1, "{}", log.text());
+        assert!(
+            reports[0].contains(r#""kv_events_pushed":"off: KV routing is off""#),
+            "{}",
+            reports[0]
+        );
+        drt.shutdown();
+    }
+
+    // A `connect` fails while the engine is down, or while it reports a setting that its
+    // plugin does not take. A restart of the engine changes either, so the host connects
+    // again: after the first wait for an engine that is down, and after 30 s for a
+    // configuration error.
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_that_cannot_connect_yet_is_connected_again() {
+        let drt = runtime().await;
+        let fake = engine();
+        fake.fail_next_connects([
+            cannot_connect("engine is not up"),
+            invalid_argument("engine reports a setting its sidecar would not run with"),
+        ]);
+        host(&drt, &fake).await;
+
+        until_placed(&drt, 1).await;
+        assert_eq!(fake.connects(), 3);
+        let times = fake.connect_times();
+        assert_eq!(times[1] - times[0], FIRST_WAIT);
+        assert_eq!(times[2] - times[1], REJECTED_WAIT);
+        assert_eq!(
+            fake.closes(),
+            0,
+            "a `connect` that fails gives nothing to close"
+        );
+        drt.shutdown();
     }
 
     #[tokio::test]
     async fn a_failure_before_the_response_stream_reports_the_engine_down() {
-        let (dispatch, request) = dispatch_to(EngineState {
-            refuses: AtomicBool::new(true),
-            ..EngineState::default()
-        });
+        let fake = engine();
+        fake.refuse_calls(Some(cannot_connect("engine is unreachable")));
+        let (dispatch, request) = dispatch_to(&fake).await;
         let Err(setup_error) = dispatch.generate(Context::new(request)).await else {
             panic!("the engine refuses the request");
         };
@@ -1336,10 +1398,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancelled_request_that_fails_before_its_stream_ends_without_an_error() {
-        let (dispatch, request) = dispatch_to(EngineState {
-            refuses: AtomicBool::new(true),
-            ..EngineState::default()
-        });
+        let fake = engine();
+        fake.refuse_calls(Some(cannot_connect("engine is unreachable")));
+        let (dispatch, request) = dispatch_to(&fake).await;
         // The client goes away, and the engine fails the request for it. That
         // is not the engine's fault: an error here would report it down.
         let request = Context::new(request);
@@ -1352,10 +1413,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_engine_that_does_not_open_its_stream_times_out() {
-        let (dispatch, request) = dispatch_to(EngineState {
-            stalls: AtomicBool::new(true),
-            ..EngineState::default()
-        });
+        let fake = engine();
+        fake.stall_calls(true);
+        let (dispatch, request) = dispatch_to(&fake).await;
         let request = request.with_establish_timeout(Some(Duration::from_secs(5)));
         let result = tokio::time::timeout(
             Duration::from_secs(60),
@@ -1375,6 +1435,23 @@ mod tests {
         );
     }
 
+    /// A plugin for a host that must not start: its `connect` fails the test.
+    struct NeverConnects;
+
+    #[async_trait]
+    impl EnginePlugin for NeverConnects {
+        fn hosts(&self) -> &[HostKind] {
+            &[HostKind::Direct]
+        }
+
+        async fn connect(
+            &self,
+            _target: &EngineTarget,
+        ) -> Result<Box<dyn EngineConnection>, DynamoError> {
+            panic!("no `connect` when the host does not start")
+        }
+    }
+
     /// Discovery other processes share fails startup: direct engines are
     /// listed, not discovered.
     #[tokio::test]
@@ -1389,11 +1466,15 @@ mod tests {
         let drt = DistributedRuntime::new(Runtime::from_current().unwrap(), config)
             .await
             .unwrap();
-        let factory: DirectEngineFactory =
-            Arc::new(|_: &DirectEngineSpec| panic!("no engine is built when discovery is shared"));
-        let result =
-            serve_direct_engines(&drt, vec![DirectEngineSpec { url: A.to_string() }], factory)
-                .await;
+        let result = serve_direct_engines(
+            &drt,
+            specs(&[A]),
+            Arc::new(NeverConnects),
+            ENGINE,
+            EngineParameters::empty(),
+            options(),
+        )
+        .await;
         assert_eq!(
             result.err().map(|rejected| rejected.error_type()),
             Some(ErrorType::Backend(BackendError::InvalidArgument))
@@ -1401,33 +1482,144 @@ mod tests {
         drt.shutdown();
     }
 
-    /// A text model would be advertised as ready, and its requests would find
-    /// no direct dispatch: the engine is rejected and not probed again.
+    // The start of the host fails with no engine in the list, and with one engine listed two
+    // times, also when the two spellings of its address differ.
     #[tokio::test]
-    async fn an_engine_with_a_text_model_input_is_rejected() {
-        let drt = DistributedRuntime::new(
-            Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
-        )
-        .await
-        .unwrap();
-        let state = Arc::new(EngineState::default());
-        state.up.store(true, Ordering::SeqCst);
-        let text = WorkerConfig {
-            model_input: dynamo_model_card::model_type::ModelInput::Text,
-            ..WorkerConfig::default()
+    async fn an_empty_list_and_an_engine_listed_twice_fail_the_start() {
+        let drt = runtime().await;
+        let start = |urls: &'static [&'static str]| {
+            let drt = drt.clone();
+            async move {
+                let result = serve_direct_engines(
+                    &drt,
+                    specs(urls),
+                    Arc::new(NeverConnects),
+                    ENGINE,
+                    EngineParameters::empty(),
+                    options(),
+                )
+                .await;
+                start_error(result)
+            }
         };
-        let dispatch = serve_direct_engines(
+        for (urls, message) in [
+            (&[][..], "direct mode needs at least one engine"),
+            (
+                &[A, " http://127.0.0.1:30001/ "][..],
+                "engine  http://127.0.0.1:30001/  is listed twice",
+            ),
+        ] {
+            let refused = start(urls).await;
+            assert_eq!(
+                refused.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            assert_eq!(refused.message(), message);
+        }
+        drt.shutdown();
+    }
+
+    // The host refuses a plugin that does not list the direct host when the host starts. It
+    // makes no `connect`, and it does not take the direct dispatch of the runtime.
+    #[tokio::test]
+    async fn a_plugin_that_does_not_list_the_direct_host_is_refused_with_no_connect() {
+        let drt = runtime().await;
+        let fake = engine().with_hosts([HostKind::Sidecar]);
+        let result = serve_direct_engines(
             &drt,
-            vec![DirectEngineSpec { url: A.to_string() }],
-            fake_factory(&state, text),
+            specs(&[A]),
+            Arc::new(fake.clone()),
+            ENGINE,
+            EngineParameters::empty(),
+            options(),
         )
-        .await
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), dispatch.stopped())
-            .await
-            .expect("a rejected engine must not be probed again");
-        assert_eq!(state.starts.load(Ordering::SeqCst), 0);
+        .await;
+        let refused = start_error(result);
+        assert_eq!(
+            refused.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert_eq!(
+            refused.message(),
+            "the plugin does not support the direct host"
+        );
+        assert_eq!(fake.connects(), 0);
+
+        // A plugin that lists the direct host starts on the same runtime.
+        let fake = engine();
+        host(&drt, &fake).await;
+        until_placed(&drt, 1).await;
+        drt.shutdown();
+    }
+
+    // The plugin checks the parameters when the host starts. Parameters that it refuses fail
+    // the start, and the host makes no `connect`.
+    #[tokio::test]
+    async fn parameters_that_the_plugin_refuses_fail_the_start_with_no_connect() {
+        /// A plugin that takes no parameters.
+        struct NoParameters(FakePlugin);
+
+        #[async_trait]
+        impl EnginePlugin for NoParameters {
+            fn hosts(&self) -> &[HostKind] {
+                self.0.hosts()
+            }
+
+            fn validate(&self, parameters: &EngineParameters) -> Result<(), EngineProviderError> {
+                parameters.expect_none()
+            }
+
+            async fn connect(
+                &self,
+                target: &EngineTarget,
+            ) -> Result<Box<dyn EngineConnection>, DynamoError> {
+                self.0.connect(target).await
+            }
+        }
+
+        let drt = runtime().await;
+        let fake = engine();
+        let result = serve_direct_engines(
+            &drt,
+            specs(&[A]),
+            Arc::new(NoParameters(fake.clone())),
+            ENGINE,
+            EngineParameters::from_json(r#"{"speed": 2}"#).unwrap(),
+            options(),
+        )
+        .await;
+        let refused = start_error(result);
+        assert_eq!(
+            refused.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert_eq!(
+            refused.message(),
+            "engine parameters: this engine type takes no parameters"
+        );
+        assert_eq!(fake.connects(), 0);
+        drt.shutdown();
+    }
+
+    // A text model would be advertised as ready, and its requests would find no direct
+    // dispatch. The host sees the model input in the description, after `connect`: it
+    // rejects the connection, closes it one time, and connects again after 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_with_a_text_model_input_is_rejected() {
+        let drt = runtime().await;
+        let fake =
+            FakePlugin::new()
+                .with_entries([entry()
+                    .describe(|description| description.worker.model_input = ModelInput::Text)]);
+        let dispatch = host(&drt, &fake).await;
+
+        until("the host connects again", || fake.connects() >= 2).await;
+        assert_eq!(fake.order()[..3], ["connect", "close", "connect"]);
+        let times = fake.connect_times();
+        assert_eq!(times[1] - times[0], REJECTED_WAIT);
+        assert!(endpoint_records(&drt).await.is_empty());
+        assert!(cards(&drt).await.is_empty());
+        assert!(dispatch.adapters.read().is_empty());
         drt.shutdown();
     }
 
@@ -1503,27 +1695,10 @@ mod tests {
     /// A frontend that dials the engine at another host subscribes there.
     #[tokio::test]
     async fn a_remote_engines_loopback_kv_publisher_is_subscribed_to_at_its_host() {
-        let drt = DistributedRuntime::new(
-            Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
-        )
-        .await
-        .unwrap();
-        let state = Arc::new(EngineState {
-            up: AtomicBool::new(true),
-            kv_events: Some("tcp://127.0.0.1:5557".to_string()),
-            ..EngineState::default()
-        });
-        let spec = DirectEngineSpec {
-            url: "http://10.30.1.241:30001".to_string(),
-        };
-        serve_direct_engines(
-            &drt,
-            vec![spec],
-            fake_factory(&state, WorkerConfig::default()),
-        )
-        .await
-        .unwrap();
+        let drt = runtime().await;
+        let fake =
+            FakePlugin::new().with_entries([entry().with_zmq_kv_events("tcp://127.0.0.1:5557", 0)]);
+        host_at(&drt, &fake, "http://10.30.1.241:30001").await;
         let card = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let cards = drt.discovery().list(DiscoveryQuery::AllModels).await;
@@ -1589,406 +1764,530 @@ mod tests {
         );
     }
 
-    struct FakeActionEngine {
-        state: Arc<EngineState>,
-        refusal: Option<DynamoError>,
+    // The host serves the tokens payload. An entry with the frames payload or the JSON payload
+    // is off: the host registers the tokens entry only. A connection that has only such
+    // entries is rejected.
+    #[tokio::test]
+    async fn an_entry_with_the_frames_or_the_json_payload_is_off() {
+        let drt = runtime().await;
+        let fake =
+            FakePlugin::new().with_entries([entry(), FakeEntry::frames(), FakeEntry::json()]);
+        let dispatch = host(&drt, &fake).await;
+
+        until_placed(&drt, 1).await;
+        let namespace = WorkerConfig::default().namespace;
+        let placed = drt
+            .discovery()
+            .list(DiscoveryQuery::NamespacedEndpoints { namespace })
+            .await
+            .unwrap();
+        assert_eq!(placed.len(), 1, "{placed:?}");
+        assert_eq!(cards(&drt).await.len(), 1);
+        assert_eq!(dispatch.adapters.read().len(), 1);
+        assert_eq!(fake.closes(), 0);
+        drt.shutdown();
+
+        assert_eq!(
+            rejection([FakeEntry::frames(), FakeEntry::json()]).await,
+            "the connection has no entry that the host serves: \
+             the frames payload is not built on this branch; \
+             the JSON payload is not built on this branch"
+        );
     }
 
-    #[async_trait]
-    impl ActionEngine for FakeActionEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            if !self.state.up.load(Ordering::SeqCst) {
-                return Err(error(
-                    ErrorType::Backend(BackendError::CannotConnect),
-                    "policy is down",
-                ));
-            }
-            Ok(EngineConfig {
-                model: "policy".to_string(),
-                ..EngineConfig::default()
+    // The host serves one entry for each engine. A connection with no entries, with two
+    // entries to serve, or with two entries of one endpoint name is rejected. A connection
+    // with one entry is registered.
+    #[tokio::test]
+    async fn a_connection_that_does_not_have_one_entry_to_serve_is_rejected() {
+        let second = || {
+            entry().describe(|description| {
+                description.worker.endpoint = "second".to_string();
             })
-        }
-
-        async fn generate(
-            &self,
-            frames: ManyIn<ActionFrame>,
-        ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-            if let Some(refusal) = &self.refusal {
-                return Err(refusal.clone());
-            }
-            let context = frames.context();
-            let (frames, _) = frames.into_parts();
-            let frames = frames.take().expect("a session's frames are taken once");
-            Ok(ResponseStream::new(
-                Box::pin(frames.map(ActionResponse::from_data)),
-                context,
-            ))
-        }
-
-        async fn engine_lost(&self) -> DynamoError {
-            self.state.lost.notified().await;
-            error(
-                ErrorType::Backend(BackendError::EngineShutdown),
-                "policy stopped",
-            )
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            self.state.cleanups.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    fn action_frames(frames: Vec<ActionFrame>) -> ManyIn<ActionFrame> {
-        Context::new(dynamo_runtime::pipeline::RequestStream::new(Box::pin(
-            futures::stream::iter(frames),
-        )))
-    }
-
-    async fn open_action_session(
-        dispatch: &DirectDispatch,
-        input: ManyIn<ActionFrame>,
-    ) -> Result<ManyOut<ActionResponse>, Error> {
-        let config = WorkerConfig::default();
-        let instance = Instance {
-            namespace: config.namespace,
-            component: config.component,
-            endpoint: config.endpoint,
-            instance_id: instance_id_for_url(A),
-            transport: TransportType::Direct(A.to_string()),
-            device_type: None,
-            request_plane_codec: None,
         };
-        StreamingDispatch::<ActionFrame, ActionResponse>::generate_bidirectional(
-            dispatch,
-            instance,
-            String::new(),
-            input,
-        )
-        .await
-    }
-
-    async fn action_session(
-        dispatch: &DirectDispatch,
-        frames: Vec<ActionFrame>,
-    ) -> Result<Vec<ActionFrame>, Error> {
-        let responses = open_action_session(dispatch, action_frames(frames)).await?;
-        Ok(responses
-            .map(|response| response.0.data.expect("an echoed frame"))
-            .collect()
-            .await)
-    }
-
-    fn dispatch_to_refusing_action_engine(refusal: DynamoError) -> DirectDispatch {
-        let dispatch = DirectDispatch::default();
-        dispatch.actions.write().insert(
-            instance_id_for_url(A),
-            Arc::new(FakeActionEngine {
-                state: Arc::default(),
-                refusal: Some(refusal),
-            }),
-        );
-        dispatch
-    }
-
-    fn refusal(error_type: ErrorType) -> DynamoError {
-        error(error_type, "policy refused the session")
-    }
-
-    async fn refused_action_session(refusal: DynamoError) -> Error {
-        let dispatch = dispatch_to_refusing_action_engine(refusal);
-        let Err(setup_error) = open_action_session(&dispatch, action_frames(Vec::new())).await
-        else {
-            panic!("the engine refuses the session");
-        };
-        setup_error
-    }
-
-    fn reported_type(setup_error: &Error) -> Option<ErrorType> {
-        setup_error
-            .downcast_ref::<DynamoError>()
-            .map(DynamoError::error_type)
-    }
-
-    #[tokio::test]
-    async fn an_action_session_that_fails_to_open_reports_the_engine_down() {
-        // The router reports an instance down for each reported type, which
-        // `dynamo-llm`'s `direct_engines` tests check against the router
-        // itself. Where the reported type is not the one the engine returned,
-        // the engine's stays in the chain as the cause.
-        for (refusal, reported) in [
-            (
-                refusal(ErrorType::Backend(BackendError::CannotConnect)),
-                ErrorType::CannotConnect,
-            ),
-            (
-                refusal(ErrorType::Backend(BackendError::Disconnected)),
-                ErrorType::Disconnected,
-            ),
-            (
-                refusal(ErrorType::Backend(BackendError::ConnectionTimeout)),
-                ErrorType::ConnectionTimeout,
-            ),
-            (
-                refusal(ErrorType::Backend(BackendError::ResponseTimeout)),
-                ErrorType::ResponseTimeout,
-            ),
-            // No classification: as the request plane reports a failure
-            // before the stream.
-            (
-                refusal(ErrorType::Backend(BackendError::Unknown)),
-                ErrorType::CannotConnect,
-            ),
-            (refusal(ErrorType::Unknown), ErrorType::CannotConnect),
-            (
-                DynamoError::msg("policy refused the session"),
-                ErrorType::CannotConnect,
-            ),
-            // The router reads these two as they are.
-            (
-                refusal(ErrorType::Backend(BackendError::EngineShutdown)),
-                ErrorType::Backend(BackendError::EngineShutdown),
-            ),
-            (
-                refusal(ErrorType::Backend(BackendError::StreamIncomplete)),
-                ErrorType::Backend(BackendError::StreamIncomplete),
-            ),
-        ] {
-            let engine_type = refusal.error_type();
-            let setup_error = refused_action_session(refusal).await;
-            assert_eq!(reported_type(&setup_error), Some(reported), "{setup_error}");
-            assert!(
-                dynamo_runtime::error::match_error_chain(setup_error.as_ref(), &[engine_type], &[]),
-                "{setup_error}"
-            );
-        }
-    }
-
-    /// A session the engine cancels, or refuses for load or for the request's
-    /// own fault, is not the engine being down, so the dispatch reports these
-    /// types. What the router does with a reported type is checked against
-    /// the router itself in `dynamo-llm`'s `direct_engines` tests.
-    #[tokio::test]
-    async fn an_action_session_refused_for_its_own_reason_does_not_report_the_engine_down() {
-        for (refusal, reported) in [
-            (
-                refusal(ErrorType::Backend(BackendError::Cancelled)),
-                ErrorType::Cancelled,
-            ),
-            (
-                refusal(ErrorType::Backend(BackendError::WorkerOverloaded)),
-                ErrorType::WorkerOverloaded,
-            ),
-            // Already top-level: passed on as the engine returned them.
-            (
-                refusal(ErrorType::CapacityExhausted),
-                ErrorType::CapacityExhausted,
-            ),
-            (
-                refusal(ErrorType::DeadlineExceeded),
-                ErrorType::DeadlineExceeded,
-            ),
-            (
-                refusal(ErrorType::InvalidRequest),
-                ErrorType::InvalidRequest,
-            ),
-            // `Internal`, which a builder given no type builds, is a type too.
-            (
-                DynamoError::builder()
-                    .message("policy refused the session")
-                    .build(),
-                ErrorType::Internal,
-            ),
-            // A canonical class is not read by its reason.
-            (
-                DynamoError::builder()
-                    .class(ErrorType::Unavailable)
-                    .reason(
-                        dynamo_runtime::error::ErrorReason::new("backend.cannot_connect")
-                            .expect("a registered reason"),
-                    )
-                    .message("policy refused the session")
-                    .build(),
-                ErrorType::Unavailable,
-            ),
-        ] {
-            let setup_error = refused_action_session(refusal).await;
-            assert_eq!(reported_type(&setup_error), Some(reported), "{setup_error}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_closed_action_session_that_fails_to_open_ends_without_an_error() {
-        let dispatch = dispatch_to_refusing_action_engine(refusal(ErrorType::Backend(
-            BackendError::CannotConnect,
-        )));
-        // The client goes away, and the engine fails the session for it. That
-        // is not the engine's fault: an error here would report it down.
-        let input = action_frames(Vec::new());
-        input.context().stop_generating();
-        let Ok(stream) = open_action_session(&dispatch, input).await else {
-            panic!("a closed session must not fail as a pre-stream failure");
-        };
-        assert_eq!(stream.count().await, 0);
-    }
-
-    /// The clock is paused: once the policy is lost the host probes it again
-    /// after `REPROBE_INITIAL_DELAY`, and each failed probe cleans up the
-    /// engine it built, on the counter this test reads. Paused, no probe is
-    /// due before the test reads the counter, whether or not its check
-    /// yields. On a real clock that holds only while the check does not
-    /// yield between its sleep and its read.
-    #[tokio::test(start_paused = true)]
-    async fn an_action_engine_serves_sessions_until_it_is_lost() {
-        let drt = DistributedRuntime::new(
-            Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
-        )
-        .await
-        .unwrap();
-        let state = Arc::new(EngineState {
-            up: AtomicBool::new(true),
-            ..EngineState::default()
-        });
-        let factory_state = state.clone();
-        let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
-            let engine = Arc::new(FakeActionEngine {
-                state: factory_state.clone(),
-                refusal: None,
-            });
-            futures::future::ready(Ok(EngineBuild::one(
-                EngineKind::Action(engine),
-                WorkerConfig::default(),
-            )))
-            .boxed()
-        });
-        let dispatch =
-            serve_direct_engines(&drt, vec![DirectEngineSpec { url: A.to_string() }], factory)
-                .await
-                .unwrap();
-        let card = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let cards = drt.discovery().list(DiscoveryQuery::AllModels).await;
-                if let Some(card) = cards.unwrap().first() {
-                    break card.deserialize_model::<ModelDeploymentCard>().unwrap();
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the policy must register its model card");
-        assert_eq!(card.name(), "policy");
-        assert_eq!(card.model_type, ModelType::Actions);
-        assert_eq!(card.model_input, ModelInput::Text);
-        assert_eq!(card.worker_type, Some(WorkerType::Aggregated));
-        assert!(
-            card.router_config.is_none(),
-            "the card must leave routing to the frontend's router mode"
-        );
-
-        let frames = vec![
-            ActionFrame::binary(vec![0xc1, 0xff]),
-            ActionFrame::text("observation"),
-        ];
+        assert_eq!(rejection([]).await, NO_ENTRIES);
+        assert_eq!(rejection([entry(), second()]).await, MORE_THAN_ONE_ENTRY);
         assert_eq!(
-            action_session(&dispatch, frames.clone()).await.unwrap(),
-            frames
+            rejection([entry(), entry()]).await,
+            "two entries have the endpoint name 'generate'"
         );
 
-        state.up.store(false, Ordering::SeqCst);
-        state.lost.notify_one();
-        // The host withdraws the card first and cleans the engine up last, with
-        // the dispatch entry removed in between, so wait for the cleanup too.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !drt
-                .discovery()
-                .list(DiscoveryQuery::AllModels)
-                .await
-                .unwrap()
-                .is_empty()
-                || state.cleanups.load(Ordering::SeqCst) == 0
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("a lost policy must leave discovery and be cleaned up");
-        assert_eq!(state.cleanups.load(Ordering::SeqCst), 1);
-        let Err(rejected) = action_session(&dispatch, frames).await else {
-            panic!("a lost policy must not serve");
-        };
+        let drt = runtime().await;
+        let fake = engine();
+        let dispatch = host(&drt, &fake).await;
+        until_placed(&drt, 1).await;
+        assert_eq!(cards(&drt).await.len(), 1);
         assert_eq!(
-            rejected
-                .downcast_ref::<DynamoError>()
-                .map(DynamoError::error_type),
-            Some(ErrorType::CannotConnect)
+            dispatch.adapters.read().keys().copied().collect::<Vec<_>>(),
+            [instance_id_for_url(A)]
         );
+        assert_eq!(fake.order(), ["connect"]);
         drt.shutdown();
     }
 
-    #[test]
-    fn direct_mode_serves_llm_and_aggregated_action_engines_only() {
-        struct NoRaw;
+    // Each rule that rejects a connection on this branch, with the reason that the host logs.
+    #[tokio::test]
+    async fn each_rejection_is_logged_with_its_reason() {
+        let no_served_name = entry().describe(|description| {
+            description.model.clear();
+            description.served_model_name = None;
+        });
+        let no_shape = entry().describe(|description| description.shapes = Shapes::default());
+        let prefill_frames = FakeEntry::frames().describe(|description| {
+            description.worker.disaggregation_mode = DisaggregationMode::Prefill;
+        });
+        let no_block_size = entry()
+            .with_zmq_kv_events("tcp://127.0.0.1:5557", 0)
+            .describe(|description| description.tokens = None);
+        let text_input =
+            entry().describe(|description| description.worker.model_input = ModelInput::Text);
+        let same_name = FakeEntry::frames().describe(|description| {
+            description.worker.endpoint = "generate".to_string();
+        });
 
-        #[async_trait]
-        impl crate::RawEngine for NoRaw {
-            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-                unreachable!("a rejected engine is not started")
-            }
-
-            async fn generate(
-                &self,
-                _request: serde_json::Value,
-                _ctx: GenerateContext,
-            ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
-            {
-                unreachable!("a rejected engine serves nothing")
-            }
-
-            async fn cleanup(&self) -> Result<(), DynamoError> {
-                Ok(())
-            }
-        }
-
-        let config = WorkerConfig::default();
-        let action = EngineKind::Action(Arc::new(FakeActionEngine {
-            state: Arc::default(),
-            refusal: None,
-        }));
-        validate_direct_engine(&action, &config).unwrap();
-        let prefill = WorkerConfig {
-            disaggregation_mode: DisaggregationMode::Prefill,
-            ..WorkerConfig::default()
-        };
-        for (engine, config) in [
-            (action, &prefill),
-            (EngineKind::Raw(Arc::new(NoRaw)), &config),
-        ] {
-            let rejected = validate_direct_engine(&engine, config).unwrap_err();
-            assert!(is_configuration_error(&rejected), "{rejected}");
-        }
+        assert_eq!(
+            rejection([no_served_name]).await,
+            "the entry 'generate' has no served name"
+        );
+        assert_eq!(
+            rejection([no_shape]).await,
+            "the entry 'generate' has no shape"
+        );
+        assert_eq!(
+            rejection([entry(), prefill_frames]).await,
+            "the entry 'frames' has the role prefill, which the frames payload does not have"
+        );
+        assert_eq!(
+            rejection([no_block_size]).await,
+            "the entry 'generate' has KV event sources and no KV block size"
+        );
+        let text_input = rejection([text_input]).await;
+        assert!(
+            text_input.starts_with(
+                "the entry 'generate': LLMEngine (token pipeline) requires ModelInput::Tokens; got 'text'"
+            ),
+            "{text_input}"
+        );
+        assert_eq!(
+            rejection([entry(), same_name]).await,
+            "two entries have the endpoint name 'generate'"
+        );
+        assert_eq!(
+            rejection([entry().with_pushed_kv_events(0)]).await,
+            PUSHED_KV_EVENTS_ON_THE_DIRECT_HOST
+        );
     }
 
-    #[test]
-    fn a_build_that_is_not_one_engine_is_a_configuration_error() {
-        let node = EngineBuild::Node(Box::new(|_, _| async { Ok(()) }.boxed()));
-        for build in [EngineBuild::Engines(Vec::new()), node] {
-            let Err(rejected) = single_engine(build) else {
-                panic!("only a build of one engine is served");
-            };
-            assert!(is_configuration_error(&rejected), "{rejected}");
+    // One event for each entry of the connection, each time the host registers a connection:
+    // the entry that the host serves, and an entry that is off with the reason.
+    #[tokio::test(start_paused = true)]
+    async fn the_capability_report_has_one_event_for_each_entry() {
+        let drt = runtime().await;
+        let fake = FakePlugin::new().with_entries([entry(), FakeEntry::frames()]);
+        let log = capture_log();
+        host(&drt, &fake).await;
+        until_placed(&drt, 1).await;
+
+        let reports = log.lines_with("capability report");
+        assert_eq!(reports.len(), 2, "{}", log.text());
+        let instance_id = instance_id_for_url(A);
+        for report in &reports {
+            for text in [
+                "INFO".to_string(),
+                format!("engine={ENGINE}"),
+                format!("instance_id={instance_id}"),
+                "host=direct".to_string(),
+                r#""tokens_payload":"on""#.to_string(),
+                r#""frames_payload":"off: not built on this branch""#.to_string(),
+                r#""connect_again":"on: in the process""#.to_string(),
+                r#""admission_gate":"off: the direct host has no admission gate""#.to_string(),
+                r#""drain":"on: the drain window of the HTTP service""#.to_string(),
+            ] {
+                assert!(report.contains(&text), "'{text}' is not in: {report}");
+            }
         }
-        let two = || {
-            let engine: Arc<dyn ActionEngine> = Arc::new(FakeActionEngine {
-                state: Arc::default(),
-                refusal: None,
-            });
-            (EngineKind::Action(engine), WorkerConfig::default())
+        for text in [
+            "endpoint=generate",
+            "model=direct-test-model",
+            "payload=tokens",
+            "entry=on ",
+            r#""hold":"off: the entry has no readiness signal""#,
+        ] {
+            assert!(
+                reports[0].contains(text),
+                "'{text}' is not in: {}",
+                reports[0]
+            );
+        }
+        for text in [
+            "endpoint=frames",
+            "payload=frames",
+            "entry=off: the frames payload is not built on this branch",
+        ] {
+            assert!(
+                reports[1].contains(text),
+                "'{text}' is not in: {}",
+                reports[1]
+            );
+        }
+
+        // The host registers the next connection of the engine: it reports again.
+        fake.lose(engine_shutdown("engine stopped"));
+        until("the host connects again", || fake.connects() == 2).await;
+        until_placed(&drt, 1).await;
+        assert_eq!(log.lines_with("capability report").len(), 4);
+        drt.shutdown();
+    }
+
+    // The target that the host builds for each `connect`: the address as the operator listed
+    // it, the direct host, the namespace of the frontend, the instance id of the address, the
+    // parameters, a limit of 30 s, and no runtime handle. The records of the engine are in
+    // that namespace.
+    #[tokio::test(start_paused = true)]
+    async fn each_connect_gets_the_target_of_the_engine() {
+        let drt = runtime().await;
+        let fake = engine();
+        let parameters = EngineParameters::from_json(r#"{"speed": 2}"#).unwrap();
+        let options = DirectEngineOptions {
+            namespace: "serving".to_string(),
+            model_path: None,
         };
-        let Err(rejected) = single_engine(EngineBuild::Engines(vec![two(), two()])) else {
-            panic!("a build of two engines is not served");
+        serve_direct_engines(
+            &drt,
+            specs(&[A]),
+            Arc::new(fake.clone()),
+            ENGINE,
+            parameters.clone(),
+            options,
+        )
+        .await
+        .unwrap();
+        let is_the_target = |target: EngineTarget| {
+            assert_eq!(target.addresses, [A]);
+            assert_eq!(target.url(), A);
+            assert_eq!(target.host, HostKind::Direct);
+            assert_eq!(target.worker.namespace, "serving");
+            assert_eq!(target.instance_id, instance_id_for_url(A));
+            assert_eq!(target.parameters, parameters);
+            assert_eq!(target.connect_timeout, Duration::from_secs(30));
+            assert!(target.runtime.is_none());
         };
-        assert!(rejected.to_string().contains("built 2"), "{rejected}");
-        assert!(single_engine(EngineBuild::Engines(vec![two()])).is_ok());
+
+        until_cards(&drt, 1).await;
+        assert_eq!(fake.connects(), 1);
+        is_the_target(fake.last_target().unwrap());
+        let serving = DiscoveryQuery::NamespacedEndpoints {
+            namespace: "serving".to_string(),
+        };
+        assert_eq!(drt.discovery().list(serving).await.unwrap().len(), 1);
+        assert!(endpoint_records(&drt).await.is_empty());
+
+        fake.lose(engine_shutdown("engine stopped"));
+        until("the host connects again", || fake.connects() == 2).await;
+        is_the_target(fake.last_target().unwrap());
+        drt.shutdown();
+    }
+
+    // The instance id of an engine is the hash of its address. The records and the dispatch
+    // entry of the engine have it, and it is the same after the host connects again.
+    #[tokio::test(start_paused = true)]
+    async fn the_instance_id_of_an_engine_is_the_same_after_each_connect() {
+        let drt = runtime().await;
+        let fake = engine();
+        let dispatch = host(&drt, &fake).await;
+        let instance_id = instance_id_for_url(A);
+        let is_the_engine = |records: Vec<Instance>| {
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].instance_id, instance_id);
+            assert!(
+                matches!(&records[0].transport, TransportType::Direct(url) if url == A),
+                "{:?}",
+                records[0].transport
+            );
+        };
+        let dispatch_keys = || dispatch.adapters.read().keys().copied().collect::<Vec<_>>();
+
+        until_placed(&drt, 1).await;
+        is_the_engine(endpoint_records(&drt).await);
+        assert_eq!(dispatch_keys(), [instance_id]);
+
+        fake.lose(engine_shutdown("engine stopped"));
+        until("the host connects again", || fake.connects() == 2).await;
+        until_placed(&drt, 1).await;
+        is_the_engine(endpoint_records(&drt).await);
+        assert_eq!(dispatch_keys(), [instance_id]);
+        assert_eq!(fake.last_target().unwrap().instance_id, instance_id);
+        assert_eq!(call(&dispatch).await.len(), 2);
+        drt.shutdown();
+    }
+
+    // A `connect` that does not return: the host drops it one second after its limit of
+    // 30 s, waits, and connects again.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_that_does_not_end_is_dropped_at_its_limit() {
+        let drt = runtime().await;
+        let fake = engine();
+        fake.hang_connect();
+        host(&drt, &fake).await;
+
+        until("the host connects again", || fake.connects() == 2).await;
+        let times = fake.connect_times();
+        assert_eq!(
+            times[1] - times[0],
+            CONNECT_LIMIT + CONNECT_TIMER_MARGIN + FIRST_WAIT
+        );
+        assert_eq!(CONNECT_LIMIT, Duration::from_secs(30));
+        assert_eq!(fake.dropped_connects(), 1);
+        assert_eq!(fake.closes(), 0);
+        drt.shutdown();
+    }
+
+    // A shutdown while `connect` runs: the host drops the `connect` and stops. There is no
+    // connection, so the host calls no `close`.
+    #[tokio::test]
+    async fn a_shutdown_cancels_a_connect() {
+        let drt = runtime().await;
+        let fake = engine();
+        fake.hang_connect();
+        let dispatch = host(&drt, &fake).await;
+        until("`connect` is called", || fake.connects() == 1).await;
+        assert_eq!(fake.dropped_connects(), 0);
+
+        drt.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), dispatch.stopped())
+            .await
+            .expect("a shutdown cancels the `connect`");
+        assert_eq!(fake.dropped_connects(), 1);
+        assert_eq!(fake.order(), ["connect"]);
+        assert!(dispatch.adapters.read().is_empty());
+    }
+
+    // A shutdown while the host waits for the next `connect`: the host stops at once. The
+    // clock is paused, so a host that waits to the end of its first wait fails the test.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_ends_the_wait_before_the_next_connect() {
+        let drt = runtime().await;
+        let fake = engine();
+        fake.set_up(false);
+        let dispatch = host(&drt, &fake).await;
+        until("`connect` is called", || fake.connects() == 1).await;
+
+        drt.shutdown();
+        tokio::time::timeout(FIRST_WAIT / 2, dispatch.stopped())
+            .await
+            .expect("a shutdown ends the wait");
+        assert_eq!(fake.order(), ["connect"]);
+    }
+
+    // The connection is lost while a call is open, and `close` of the plugin does not
+    // return. Before `close` returns: the records and the dispatch entry are gone, the open
+    // call ended with an engine-shutdown error, and a new request finds no engine.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_connection_is_withdrawn_and_its_open_calls_end_before_close_returns() {
+        let drt = runtime().await;
+        let fake = engine();
+        fake.hold_calls();
+        fake.hang_close();
+        let dispatch = host(&drt, &fake).await;
+        until_placed(&drt, 1).await;
+        assert_eq!(cards(&drt).await.len(), 1);
+        let mut open = dispatch
+            .generate(Context::new(routed_request()))
+            .await
+            .expect("the engine takes the request");
+        assert_eq!(fake.held(), 1);
+
+        let lost_at = Instant::now();
+        fake.lose(engine_shutdown("engine stopped"));
+        until("the host closes the connection", || fake.closes() == 1).await;
+        assert!(lost_at.elapsed() < CLOSE_LIMIT, "`close` did not return");
+        assert!(endpoint_records(&drt).await.is_empty());
+        assert!(cards(&drt).await.is_empty());
+        assert!(dispatch.adapters.read().is_empty());
+
+        let terminal = tokio::time::timeout(Duration::from_secs(1), open.next())
+            .await
+            .expect("the open call did not end")
+            .expect("the terminal item");
+        assert_eq!(
+            terminal
+                .error
+                .expect("an engine-shutdown error")
+                .error_type(),
+            ErrorType::Backend(BackendError::EngineShutdown)
+        );
+        assert_eq!(
+            refused_call(&dispatch).await,
+            Some(ErrorType::CannotConnect)
+        );
+        assert!(lost_at.elapsed() < CLOSE_LIMIT, "`close` did not return");
+        assert_eq!(fake.order(), ["connect", "close"]);
+        drt.shutdown();
+    }
+
+    // `close` of the plugin does not return. The host stops it at 10 s, waits, and connects
+    // again. It does not call `close` of that connection a second time.
+    #[tokio::test(start_paused = true)]
+    async fn close_runs_one_time_and_has_a_limit_of_ten_seconds() {
+        let drt = runtime().await;
+        let fake = engine();
+        fake.hang_close();
+        host(&drt, &fake).await;
+        until_placed(&drt, 1).await;
+
+        let lost_at = Instant::now();
+        fake.lose(engine_shutdown("engine stopped"));
+        until("the host connects again", || fake.connects() == 2).await;
+        let again = fake.connect_times()[1] - lost_at;
+        assert!(
+            again >= CLOSE_LIMIT + FIRST_WAIT && again < CLOSE_LIMIT + FIRST_WAIT * 2,
+            "{again:?}"
+        );
+        assert_eq!(CLOSE_LIMIT, Duration::from_secs(10));
+        assert_eq!(fake.order(), ["connect", "close", "connect"]);
+
+        until_placed(&drt, 1).await;
+        assert_eq!(fake.closes(), 1);
+        drt.shutdown();
+    }
+
+    // An entry that is not ready when the host connects: the host registers its model card
+    // and its call wrapper, and no endpoint record, so routers place no request on it. A
+    // request that a router addressed to it before the hold still reaches the engine. When
+    // the entry is ready, the host registers the endpoint record.
+    #[tokio::test]
+    async fn an_entry_that_is_not_ready_at_connect_has_its_card_and_no_placement() {
+        let drt = runtime().await;
+        let (ready, readiness) = watch::channel(false);
+        let fake = FakePlugin::new().with_entries([entry().with_readiness(readiness)]);
+        let log = capture_log();
+        let dispatch = host(&drt, &fake).await;
+
+        until_cards(&drt, 1).await;
+        until("the host registers the entry", || {
+            !log.lines_with("serving engine directly").is_empty()
+        })
+        .await;
+        assert!(endpoint_records(&drt).await.is_empty());
+        let reports = log.lines_with("capability report");
+        assert_eq!(reports.len(), 1, "{}", log.text());
+        assert!(reports[0].contains(r#""hold":"on""#), "{}", reports[0]);
+
+        let items = call(&dispatch).await;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.error.is_none()));
+        assert_eq!(fake.served(), 1);
+
+        ready.send(true).unwrap();
+        until_placed(&drt, 1).await;
+        assert_eq!(cards(&drt).await.len(), 1);
+        assert_eq!(fake.order(), ["connect"]);
+        drt.shutdown();
+    }
+
+    // The entry goes on hold while a call is open: the endpoint record goes, the model card
+    // and the dispatch entry stay, and the open call continues to its end. When the entry is
+    // ready again, the endpoint record returns. The connection is the same.
+    #[tokio::test]
+    async fn a_hold_takes_the_entry_out_of_placement_and_keeps_its_open_calls() {
+        let drt = runtime().await;
+        let (ready, readiness) = watch::channel(true);
+        let fake = FakePlugin::new().with_entries([entry().with_readiness(readiness)]);
+        fake.hold_calls();
+        let dispatch = host(&drt, &fake).await;
+        until_placed(&drt, 1).await;
+        let open = dispatch
+            .generate(Context::new(routed_request()))
+            .await
+            .expect("the engine takes the request");
+        assert_eq!(fake.held(), 1);
+
+        ready.send(false).unwrap();
+        until_placed(&drt, 0).await;
+        assert_eq!(cards(&drt).await.len(), 1);
+        assert_eq!(dispatch.adapters.read().len(), 1);
+        assert_eq!(fake.held(), 1, "the open call continues");
+
+        fake.release_calls();
+        let items: Vec<_> = tokio::time::timeout(Duration::from_secs(5), open.collect())
+            .await
+            .expect("the open call did not end");
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.error.is_none()));
+
+        ready.send(true).unwrap();
+        until_placed(&drt, 1).await;
+        assert_eq!(cards(&drt).await.len(), 1);
+        assert_eq!(fake.order(), ["connect"]);
+        drt.shutdown();
+    }
+
+    // The plugin drops the sender of the readiness signal: the last value stays. An entry
+    // that was on hold stays out of placement, and the host still follows the loss of the
+    // connection.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_readiness_stays_when_the_plugin_drops_its_sender() {
+        let drt = runtime().await;
+        let (ready, readiness) = watch::channel(true);
+        let fake = FakePlugin::new().with_entries([entry().with_readiness(readiness)]);
+        let dispatch = host(&drt, &fake).await;
+        until_placed(&drt, 1).await;
+
+        ready.send(false).unwrap();
+        until_placed(&drt, 0).await;
+        drop(ready);
+        tokio::time::sleep(PLACEMENT_RETRY_INTERVAL * 5).await;
+        assert!(endpoint_records(&drt).await.is_empty());
+        assert_eq!(cards(&drt).await.len(), 1);
+        assert_eq!(dispatch.adapters.read().len(), 1);
+        assert_eq!(fake.order(), ["connect"]);
+
+        fake.set_up(false);
+        fake.lose(engine_shutdown("engine stopped"));
+        until_cards(&drt, 0).await;
+        until("the host closes the connection", || fake.closes() == 1).await;
+        assert!(dispatch.adapters.read().is_empty());
+        drt.shutdown();
+    }
+
+    // The host stops. The engine serves for the drain window: a request that the HTTP
+    // service admitted still reaches it. Then the host withdraws the entry and closes the
+    // connection one time, and makes no `connect`.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_stop_keeps_the_engine_for_the_drain_window() {
+        let drt = runtime().await;
+        let fake = engine();
+        let drain = Duration::from_secs(60);
+        let dispatch = serve_direct_engines_with_shutdown_drain(
+            &drt,
+            specs(&[A]),
+            Arc::new(fake.clone()),
+            ENGINE,
+            EngineParameters::empty(),
+            options(),
+            drain,
+        )
+        .await
+        .unwrap();
+        until_placed(&drt, 1).await;
+
+        let stopped_at = Instant::now();
+        drt.shutdown();
+        tokio::time::sleep(drain / 2).await;
+        assert_eq!(fake.order(), ["connect"]);
+        assert_eq!(call(&dispatch).await.len(), 2);
+        assert_eq!(fake.served(), 1);
+
+        tokio::time::timeout(TEST_LIMIT, dispatch.stopped())
+            .await
+            .expect("the host stops after the drain window");
+        assert!(stopped_at.elapsed() >= drain);
+        assert!(stopped_at.elapsed() < drain + FIRST_WAIT);
+        assert_eq!(fake.order(), ["connect", "close"]);
+        assert!(dispatch.adapters.read().is_empty());
+        assert_eq!(
+            refused_call(&dispatch).await,
+            Some(ErrorType::CannotConnect)
+        );
     }
 }

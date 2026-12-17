@@ -34,6 +34,9 @@ pub fn engine_plugin_registry() -> &'static EnginePluginRegistry {
 /// Register the engine types Dynamo ships for a host that resolves them by name. A later catalog
 /// that reuses one of these names fails registration rather than replacing it.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
+    // The SGLang crate registers a provider of its engine factory. The registry holds the
+    // plugin that the bridge of `dynamo-backend-common` makes from it
+    // (`EnginePluginRegistry::register_legacy`).
     dynamo_sglang::plugin::register(registry)?;
     Ok(())
 }
@@ -47,7 +50,8 @@ pub fn default_registry() -> EnginePluginRegistry {
 
 #[cfg(test)]
 mod tests {
-    use dynamo_backend_common::plugins::EngineHost;
+    use dynamo_backend_common::connection::{EngineParameters, HostKind};
+    use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
 
     use super::*;
 
@@ -66,7 +70,18 @@ mod tests {
         assert_eq!(registry.engine_types().collect::<Vec<_>>(), ["sglang"]);
         assert_eq!(
             registry.hosts("sglang"),
-            Some(&[EngineHost::Direct, EngineHost::Sidecar][..])
+            Some(&[HostKind::Direct, HostKind::Sidecar][..])
         );
+    }
+
+    #[test]
+    fn each_host_resolves_the_shipped_sglang_type_to_its_plugin() {
+        let registry = default_registry();
+        for host in [HostKind::Direct, HostKind::Sidecar] {
+            let Ok(plugin) = registry.resolve(host, "sglang", &EngineParameters::empty()) else {
+                panic!("the {host} host resolves the sglang engine type");
+            };
+            assert_eq!(plugin.hosts(), [HostKind::Direct, HostKind::Sidecar]);
+        }
     }
 }

@@ -45,3 +45,42 @@ pub fn connection_timeout(message: impl Into<String>) -> DynamoError {
 pub fn stream_incomplete(message: impl Into<String>) -> DynamoError {
     backend_error(BackendError::StreamIncomplete, message)
 }
+
+/// A [`DynamoError`] with the class worker unavailable: the engine is on hold and does not
+/// take the call. The router passes over the replica, and the request goes to a different one.
+///
+/// The class is `ErrorType::WorkerUnavailable`. It has no [`BackendError`] category, so
+/// [`backend_error`] cannot build it.
+pub fn worker_unavailable(message: impl Into<String>) -> DynamoError {
+    DynamoError::builder()
+        .error_type(ErrorType::WorkerUnavailable)
+        .message(message)
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_unavailable_has_the_top_level_class() {
+        let error = worker_unavailable("the engine is on hold");
+        assert_eq!(error.error_type(), ErrorType::WorkerUnavailable);
+        assert_eq!(error.message(), "the engine is on hold");
+    }
+
+    #[test]
+    fn each_backend_constructor_has_its_category() {
+        let errors = [
+            (invalid_argument("m"), BackendError::InvalidArgument),
+            (engine_shutdown("m"), BackendError::EngineShutdown),
+            (cannot_connect("m"), BackendError::CannotConnect),
+            (connection_timeout("m"), BackendError::ConnectionTimeout),
+            (stream_incomplete("m"), BackendError::StreamIncomplete),
+        ];
+        for (error, category) in errors {
+            assert_eq!(error.error_type(), ErrorType::Backend(category));
+            assert_eq!(error.message(), "m");
+        }
+    }
+}

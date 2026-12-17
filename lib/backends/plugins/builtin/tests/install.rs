@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
-use dynamo_backend_common::plugins::{
-    EngineHost, EngineParameters, EnginePluginRegistry, EngineProviderError,
-};
+use dynamo_backend_common::connection::HostKind;
+use dynamo_backend_common::plugins::EnginePluginRegistry;
+use dynamo_backend_common::testing::FakePlugin;
 use dynamo_engine_plugins::{
     default_registry, engine_plugin_registry, install_engine_plugin_registry,
 };
@@ -24,12 +24,9 @@ fn the_first_installed_registry_is_the_one_every_caller_gets() {
 
     let mut registry = default_registry();
     registry
-        .register(
+        .register_plugin(
             "catalog-engine",
-            &[EngineHost::Direct],
-            Arc::new(|_: &EngineParameters| {
-                Err(EngineProviderError::new("not built in this test"))
-            }),
+            Arc::new(FakePlugin::new().with_hosts([HostKind::Direct])),
         )
         .unwrap();
     assert!(install_engine_plugin_registry(registry));

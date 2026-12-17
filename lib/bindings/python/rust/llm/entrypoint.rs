@@ -15,8 +15,9 @@ use pyo3::{
 use pyo3_async_runtimes::TaskLocals;
 
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
+use dynamo_backend_common::connection::{EngineParameters, EnginePlugin, HostKind};
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec};
-use dynamo_backend_common::plugins::{self, EngineParameters, host::EnginePluginRegistryHostExt};
+use dynamo_backend_common::plugins::{self, host::EnginePluginRegistryHostExt};
 use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
 use dynamo_kv_indexer::host::ApproximateCachePolicyKind as RsApproximateCachePolicyKind;
@@ -558,15 +559,18 @@ pub(crate) struct EntrypointArgs {
 /// Engines the frontend dials directly over their native gRPC API (`--direct`).
 #[derive(Clone)]
 struct DirectEngines {
+    /// The engine type that `--direct-backend` names.
+    engine_type: String,
     /// What `--direct-backend` resolved to when the arguments were built, so an engine type
     /// that is not linked fails before any model is fetched.
-    backend: plugins::EngineFactory,
+    backend: Arc<dyn EnginePlugin>,
     urls: Vec<String>,
 }
 
 impl std::fmt::Debug for DirectEngines {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DirectEngines")
+            .field("engine_type", &self.engine_type)
             .field("urls", &self.urls)
             .finish_non_exhaustive()
     }
@@ -766,10 +770,10 @@ impl EntrypointArgs {
             ais_perf_config,
             direct: direct_backend
                 .map(|backend| {
-                    let backend =
-                        resolve_direct_backend(&backend).map_err(PyValueError::new_err)?;
+                    let plugin = resolve_direct_backend(&backend).map_err(PyValueError::new_err)?;
                     Ok::<_, PyErr>(DirectEngines {
-                        backend,
+                        engine_type: backend,
+                        backend: plugin,
                         urls: engine_urls.unwrap_or_default(),
                     })
                 })
@@ -933,9 +937,22 @@ async fn serve_direct_engines(
         model_path,
     };
     let specs = direct_engine_specs(&direct.urls)?;
-    let factory = plugins::host::direct_engine_factory(direct.backend, options);
-    dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
+    dynamo_backend_common::direct::serve_direct_engines(
+        drt,
+        specs,
+        direct.backend,
+        &direct.engine_type,
+        direct_engine_parameters(),
+        options,
+    )
+    .await?;
     Ok(())
+}
+
+/// The parameters of the engine type of a `--direct` frontend. The command line has no
+/// argument for them, so each engine type gets none.
+fn direct_engine_parameters() -> EngineParameters {
+    EngineParameters::empty()
 }
 
 /// The engine plugins this build links: the shipped ones, then what `catalog` registers. A
@@ -950,17 +967,13 @@ pub(crate) fn linked_engine_plugins(
     Ok(engines)
 }
 
-/// What `--direct-backend` names: the factory of an engine type from the engine plugins linked
+/// What `--direct-backend` names: the plugin of an engine type from the engine plugins linked
 /// into this build. An unknown type is refused with the linked types, and one that does not
 /// list the direct host with the hosts it supports. [`EntrypointArgs`] resolves it when it is
 /// built, before `make_engine` runs.
-fn resolve_direct_backend(backend: &str) -> Result<plugins::EngineFactory, String> {
+fn resolve_direct_backend(backend: &str) -> Result<Arc<dyn EnginePlugin>, String> {
     dynamo_engine_plugins::engine_plugin_registry()
-        .resolve(
-            plugins::EngineHost::Direct,
-            backend,
-            &EngineParameters::empty(),
-        )
+        .resolve(HostKind::Direct, backend, &direct_engine_parameters())
         .map_err(|error| format!("--direct-backend: {error}"))
 }
 
@@ -1157,6 +1170,8 @@ where
 
 #[cfg(test)]
 mod direct_engine_tests {
+    use dynamo_backend_common::connection::{EngineConnection, EngineTarget};
+
     use super::*;
 
     #[test]
@@ -1181,26 +1196,38 @@ mod direct_engine_tests {
         );
     }
 
+    /// A plugin for the direct host that gives no connection.
+    struct NotBuilt;
+
+    #[async_trait::async_trait]
+    impl EnginePlugin for NotBuilt {
+        fn hosts(&self) -> &[HostKind] {
+            &[HostKind::Direct]
+        }
+
+        async fn connect(
+            &self,
+            _target: &EngineTarget,
+        ) -> Result<Box<dyn EngineConnection>, dynamo_runtime::error::DynamoError> {
+            Err(dynamo_backend_common::error::invalid_argument(
+                "not built in this test",
+            ))
+        }
+    }
+
     /// A catalog that registers the engine type `name` for the direct host.
     fn catalog_with(
         name: &'static str,
     ) -> impl FnOnce(&mut plugins::EnginePluginRegistry) -> Result<(), plugins::EnginePluginRegistryError>
     {
-        move |registry| {
-            registry.register(
-                name,
-                &[plugins::EngineHost::Direct],
-                Arc::new(|_: &EngineParameters| {
-                    Err(plugins::EngineProviderError::new("not built in this test"))
-                }),
-            )
-        }
+        move |registry| registry.register_plugin(name, Arc::new(NotBuilt))
     }
 
     #[test]
     fn a_catalog_adds_engine_types_but_cannot_take_a_shipped_name() {
         let linked = linked_engine_plugins(catalog_with("toy")).unwrap();
         assert_eq!(linked.engine_types().collect::<Vec<_>>(), ["sglang", "toy"]);
+        assert_eq!(linked.hosts("toy"), Some(&[HostKind::Direct][..]));
 
         let Err(err) = linked_engine_plugins(catalog_with("sglang")) else {
             panic!("a catalog must not replace shipped engine type sglang");

@@ -14,3 +14,6 @@ description = "Engine plugins shipped with Dynamo"
 [dependencies]
 dynamo-backend-common = { workspace = true }
 dynamo-sglang = { workspace = true }
+
+[dev-dependencies]
+dynamo-backend-common = { workspace = true, features = ["testing"] }

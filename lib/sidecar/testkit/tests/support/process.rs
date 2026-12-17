@@ -217,6 +217,48 @@ impl Environment {
     ) -> Process {
         Process::spawn::<F>(self, endpoint, mode, deadline, true, 0, &[])
     }
+
+    /// Start the sidecar of `F` with more environment variables. They are set last, so one
+    /// can replace a variable that each process test sets.
+    #[allow(dead_code)] // not every suite
+    pub fn spawn_with_environment<F: ProcessFixture>(
+        &self,
+        endpoint: &str,
+        mode: DisaggregationMode,
+        deadline: u64,
+        variables: &[(&str, &str)],
+    ) -> Process {
+        let mut command = F::command(&self.model);
+        command.args(["--grpc-endpoint", endpoint]);
+        command.args(transport_args(deadline));
+        Process::spawn_worker(self, command, mode, 0, variables)
+    }
+
+    /// Start the fake-plugin sidecar (`examples/fake_plugin_sidecar.rs`): the runner of the
+    /// sidecars over a fake engine that the test drives with signals. `cargo test` builds the
+    /// examples of the package with its tests.
+    #[allow(dead_code)] // not every suite
+    pub fn spawn_fake_plugin(&self) -> Process {
+        let mut command = crate::support::sidecar_command(
+            "examples/fake_plugin_sidecar",
+            "DYNAMO_FAKE_PLUGIN_SIDECAR",
+        );
+        command.args(["--model-path", &self.model]);
+        Process::spawn_worker(self, command, DisaggregationMode::Aggregated, 0, &[])
+    }
+}
+
+/// The flags of the engine connection that each process test gives a sidecar.
+fn transport_args(deadline: u64) -> [String; 6] {
+    [
+        "--grpc-connections",
+        "1",
+        "--grpc-connect-attempt-timeout-secs",
+        "1",
+        "--grpc-startup-deadline-secs",
+        &deadline.to_string(),
+    ]
+    .map(str::to_string)
 }
 
 impl Drop for Environment {
@@ -355,6 +397,27 @@ impl Process {
         grace_secs: u64,
         extra: &[&str],
     ) -> Self {
+        let mut command = F::command(&env.model);
+        command.args(extra);
+        let mut variables = Vec::new();
+        if from_env {
+            variables.push(("DYN_SIDECAR_GRPC_ENDPOINT", endpoint));
+        } else {
+            command.args(["--grpc-endpoint", endpoint]);
+        }
+        command.args(transport_args(deadline));
+        Self::spawn_worker(env, command, mode, grace_secs, &variables)
+    }
+
+    /// Start `command` as a worker process of `env`: with the worker flags that each sidecar
+    /// takes, the environment of a process test, then `variables`.
+    fn spawn_worker(
+        env: &Environment,
+        mut command: std::process::Command,
+        mode: DisaggregationMode,
+        grace_secs: u64,
+        variables: &[(&str, &str)],
+    ) -> Self {
         use std::os::unix::process::CommandExt;
         let role = match mode {
             DisaggregationMode::Aggregated => "agg",
@@ -367,8 +430,6 @@ impl Process {
         let index = SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stdout = env.root.path().join(format!("{role}-{index}.stdout"));
         let stderr = env.root.path().join(format!("{role}-{index}.stderr"));
-        let mut command = F::command(&env.model);
-        command.args(extra);
         for (key, _) in std::env::vars_os() {
             let key_text = key.to_string_lossy();
             if key_text.starts_with("DYN_")
@@ -377,11 +438,6 @@ impl Process {
             {
                 command.env_remove(key);
             }
-        }
-        if from_env {
-            command.env("DYN_SIDECAR_GRPC_ENDPOINT", endpoint);
-        } else {
-            command.args(["--grpc-endpoint", endpoint]);
         }
         #[cfg(target_os = "linux")]
         {
@@ -401,12 +457,6 @@ impl Process {
         }
         let child = command
             .args([
-                "--grpc-connections",
-                "1",
-                "--grpc-connect-attempt-timeout-secs",
-                "1",
-                "--grpc-startup-deadline-secs",
-                &deadline.to_string(),
                 "--namespace",
                 &env.namespace,
                 "--component",
@@ -441,6 +491,7 @@ impl Process {
             .env("DYN_PREFILL_DRAIN_TIMEOUT_S", "0")
             .env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1")
+            .envs(variables.iter().copied())
             .stdout(Stdio::from(std::fs::File::create(&stdout).unwrap()))
             .stderr(Stdio::from(std::fs::File::create(&stderr).unwrap()))
             .process_group(0)
@@ -481,6 +532,38 @@ impl Process {
             std::fs::read_to_string(&self.stdout).unwrap_or_default(),
             std::fs::read_to_string(&self.stderr).unwrap_or_default()
         )
+    }
+
+    /// The events of the log of the process whose message is `message`. The log is JSON lines.
+    #[allow(dead_code)] // not every suite
+    pub fn log_events(&self, message: &str) -> Vec<serde_json::Value> {
+        self.logs()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["message"] == message)
+            .collect()
+    }
+
+    /// The address of the system status server of the process, from its log. The server binds
+    /// a port that the system picks, so a test has no port to reserve.
+    #[allow(dead_code)] // not every suite
+    pub async fn system_address(&mut self) -> std::net::SocketAddr {
+        const BOUND: &str = "[spawn_system_status_server] system status server bound to: ";
+        bounded("the system status server binds", async {
+            loop {
+                let address = self
+                    .logs()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .find_map(|event| event["message"].as_str()?.strip_prefix(BOUND)?.parse().ok());
+                if let Some(address) = address {
+                    return address;
+                }
+                assert!(self.is_running(), "the sidecar exited\n{}", self.logs());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
     }
 
     pub async fn shutdown(&mut self) {
